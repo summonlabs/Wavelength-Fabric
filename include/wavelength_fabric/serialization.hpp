@@ -37,6 +37,8 @@ class Encoder {
   void bytes(std::span<const std::uint8_t> value);
 
   [[nodiscard]] bool overflowed() const noexcept { return overflowed_; }
+  // Marks the encoding as unusable: the value cannot be represented.
+  void fail() noexcept { overflowed_ = true; }
   [[nodiscard]] const std::vector<std::uint8_t>& buffer() const noexcept { return buffer_; }
   [[nodiscard]] std::size_t size() const noexcept { return buffer_.size(); }
   [[nodiscard]] std::vector<std::uint8_t> take() { return std::move(buffer_); }

@@ -25,6 +25,13 @@ inline constexpr std::int64_t kTimeMin = -0x7FFF'FFFF'FFFF'FFFFll - 1;
   return a + b;
 }
 
+// Subtraction of its own: the smallest value has no negation.
+[[nodiscard]] constexpr std::int64_t satSub(std::int64_t a, std::int64_t b) noexcept {
+  if (b < 0 && a > kTimeMax + b) return kTimeMax;
+  if (b > 0 && a < kTimeMin + b) return kTimeMin;
+  return a - b;
+}
+
 [[nodiscard]] constexpr std::int64_t satMul(std::int64_t a, std::int64_t b) noexcept {
   if (a == 0 || b == 0) return 0;
   const bool negative = (a < 0) != (b < 0);
@@ -111,10 +118,10 @@ class Instant {
     return Instant(detail::satAdd(value_, d.nanos()));
   }
   [[nodiscard]] constexpr Instant operator-(Duration d) const noexcept {
-    return Instant(detail::satAdd(value_, -d.nanos()));
+    return Instant(detail::satSub(value_, d.nanos()));
   }
   [[nodiscard]] constexpr Duration operator-(Instant other) const noexcept {
-    return Duration::nanos(detail::satAdd(value_, -other.value_));
+    return Duration::nanos(detail::satSub(value_, other.value_));
   }
 
  private:

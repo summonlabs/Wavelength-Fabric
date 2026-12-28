@@ -2,6 +2,7 @@
 
 #include <cstdint>
 #include <deque>
+#include <functional>
 #include <map>
 #include <optional>
 #include <span>
@@ -26,6 +27,10 @@ inline constexpr std::size_t kMaxExclusionDomainsPerMember = 8;
 
 // Maximum number of label/detail characters persisted for a single record.
 inline constexpr std::size_t kMaxLabelBytes = 256;
+
+// Maximum number of detail characters of one audit record that can be read
+// back from durable state.
+inline constexpr std::size_t kMaxAuditDetailBytes = 4096;
 
 struct RuntimeState {
   RuntimeConfig config;
@@ -69,6 +74,23 @@ void appendAudit(RuntimeState& state, AuditKind kind, Instant at, AllocationOutc
                  ReservationId reservation, ReservationGeneration generation,
                  SpectrumDomainId domain, SlotRange slots, FrequencyRange frequency,
                  std::string detail);
+
+// Moves the last-activity instant forward. Callers supply their own instants,
+// so an operation may complete with an older one; the mark never moves back.
+void noteActivity(RuntimeState& state, Instant at) noexcept;
+
+// What an operation has to put back when it cannot be made durable.
+struct OperationMark {
+  AuditSequence audit{};
+  Instant lastActivityAt{};
+  RuntimeStats stats;
+};
+[[nodiscard]] OperationMark markOperation(const RuntimeState& state);
+
+// Takes back the audit records (up to and including `recorded`), the counters
+// and the activity instant of an operation that was rolled back. The count of
+// failed writes stays.
+void withdrawOperation(RuntimeState& state, const OperationMark& mark, AuditSequence recorded);
 
 // ---------------------------------------------------------------------------
 // Indices
@@ -175,13 +197,27 @@ struct Evaluation {
 // a failure must roll its mutation back: no ownership change survives a commit
 // that did not cross the durable boundary.
 [[nodiscard]] Status persistAfterMutation(RuntimeState& state);
+
+// Keeps an image that this runtime has written in step with a registration or a
+// publication: with durable commits an accepted change is saved before it is
+// confirmed, otherwise a restart would bring back what it replaced. Until the
+// first commit there is no image to keep. `restore` puts the previous entry back
+// when the save fails.
+[[nodiscard]] Status persistRegistration(RuntimeState& state, const OperationMark& mark,
+                                         const std::function<void()>& restore);
 [[nodiscard]] Status readStateFile(const std::string& path, std::vector<std::uint8_t>& out,
                                    std::uint64_t maxBytes);
 
 // ---------------------------------------------------------------------------
 // Terminal reservation pruning
 // ---------------------------------------------------------------------------
-void pruneTerminalReservations(RuntimeState& state);
+struct PrunedReservation {
+  SpectrumReservation reservation;
+  // True when the request identity still resolved to this record.
+  bool indexed{false};
+};
+void pruneTerminalReservations(RuntimeState& state, std::vector<PrunedReservation>& pruned);
+void restorePrunedReservations(RuntimeState& state, const std::vector<PrunedReservation>& pruned);
 
 }  // namespace detail
 }  // namespace wavelength_fabric

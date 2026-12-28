@@ -12,7 +12,7 @@ namespace wavelength_fabric {
 
 namespace {
 
-constexpr std::uint32_t kMaxReservationListBytes = 4096;
+constexpr std::uint32_t kMaxReservationList = 1u << 20;
 constexpr std::uint32_t kMaxDescriptionCount = 1u << 20;
 constexpr std::uint32_t kMaxUsageList = 1u << 20;
 constexpr std::uint32_t kMaxAuditList = 1u << 20;
@@ -149,7 +149,9 @@ template <class T, class DecodeFn>
 bool readList(Decoder& in, std::vector<T>& values, std::uint32_t maxCount, DecodeFn decodeOne) {
   std::uint32_t count = 0;
   if (!in.u32(count)) return false;
-  if (count > maxCount) {
+  // An entry takes at least one byte, so a count above the bytes present is
+  // refused before memory is reserved for it.
+  if (count > maxCount || count > in.remaining()) {
     in.fail();
     return false;
   }
@@ -298,7 +300,7 @@ bool readRenewArgs(Decoder& in, RenewArgs& value) {
       !in.u32(value.maxRenewals)) {
     return false;
   }
-  if (extension <= 0 || now < 0) {
+  if (now < 0) {
     in.fail();
     return false;
   }
@@ -434,7 +436,8 @@ Status SpectrumServer::start() {
   const Status listened = listenTcp(options, listener_, port_);
   if (!listened.ok()) return listened;
 
-  stopping_.store(false, std::memory_order_release);
+  // stopping_ is left alone: a stop() that came first is not undone, serve()
+  // then returns at once.
   workers_.reserve(config_.workerThreads);
   for (std::uint32_t index = 0; index < config_.workerThreads; ++index) {
     workers_.emplace_back([this]() { workerLoop(); });
@@ -458,6 +461,8 @@ void SpectrumServer::stop() {
 }
 
 void SpectrumServer::serve() {
+  // Without a listener every accept fails at once and the loop never ends.
+  if (!started_) return;
   while (!stopping_.load(std::memory_order_acquire)) {
     Socket connection;
     std::string peer;
@@ -536,6 +541,15 @@ void SpectrumServer::serveConnection(Socket& connection) {
     reply.op = frame.op;
     reply.requestId = frame.requestId;
     reply.payload = envelope(status, data);
+    if (reply.payload.size() > config_.maxPayloadBytes ||
+        reply.payload.size() > kMaxFramePayloadBytes) {
+      // The caller hears the reason instead of a closed connection.
+      reply.payload = envelope(
+          fail(StatusCode::LimitExceeded,
+               std::string(toToken(frame.op)) + " was executed, but its reply of " +
+                   std::to_string(reply.payload.size()) + " bytes exceeds the frame bound"),
+          {});
+    }
     const Status written = writeFrame(connection, reply, config_.maxPayloadBytes);
     if (!written.ok()) break;
     if (shutdown) {
@@ -701,7 +715,8 @@ Status SpectrumServer::dispatch(OpCode op, const std::vector<std::uint8_t>& payl
                                        ? runtime_.expireLeases(args.now)
                                        : runtime_.reclaimExpired(args.now);
       encode(out, report);
-      break;
+      data = out.take();
+      return report.status;
     }
     case OpCode::QueryReservation: {
       std::uint64_t id = 0;
@@ -923,13 +938,17 @@ Status SpectrumClient::enumerate(const SpectrumRequest& request, CandidateSet& o
   encode(encoder, request);
   std::vector<std::uint8_t> reply;
   const Status status = call(OpCode::Enumerate, encoder.take(), reply);
-  if (!status.ok()) return status;
+  if (!status.ok() && reply.empty()) {
+    out = CandidateSet{};
+    out.status = status;
+    return status;
+  }
   Decoder decoder(reply);
   if (!decode(decoder, out) || !decoder.exhausted()) {
     close();
     return fail(StatusCode::Corruption, "the enumerate reply is malformed");
   }
-  return okStatus();
+  return status;
 }
 
 Status SpectrumClient::explain(const SpectrumRequest& request, DecisionExplanation& out) {
@@ -951,6 +970,14 @@ Status SpectrumClient::allocate(const SpectrumRequest& request, AllocationDecisi
   encode(encoder, request);
   std::vector<std::uint8_t> reply;
   const Status status = call(OpCode::Allocate, encoder.take(), reply);
+  if (!status.ok() && reply.empty()) {
+    // No decision came back: the transport failed or the server refused the
+    // payload. The reason is that status, and out must not keep an earlier
+    // decision.
+    out = AllocationDecision{};
+    out.status = status;
+    return status;
+  }
   Decoder decoder(reply);
   if (!decode(decoder, out) || !decoder.exhausted()) {
     close();
@@ -1020,13 +1047,17 @@ Status SpectrumClient::expireLeases(const SweepArgs& args, ReclaimReport& out) {
   writeSweepArgs(encoder, args);
   std::vector<std::uint8_t> reply;
   const Status status = call(OpCode::ExpireLeases, encoder.take(), reply);
-  if (!status.ok()) return status;
+  if (!status.ok() && reply.empty()) {
+    out = ReclaimReport{};
+    out.status = status;
+    return status;
+  }
   Decoder decoder(reply);
   if (!decode(decoder, out) || !decoder.exhausted()) {
     close();
     return fail(StatusCode::Corruption, "the expire-leases reply is malformed");
   }
-  return okStatus();
+  return status;
 }
 
 Status SpectrumClient::reclaimExpired(const SweepArgs& args, ReclaimReport& out) {
@@ -1034,13 +1065,17 @@ Status SpectrumClient::reclaimExpired(const SweepArgs& args, ReclaimReport& out)
   writeSweepArgs(encoder, args);
   std::vector<std::uint8_t> reply;
   const Status status = call(OpCode::ReclaimExpired, encoder.take(), reply);
-  if (!status.ok()) return status;
+  if (!status.ok() && reply.empty()) {
+    out = ReclaimReport{};
+    out.status = status;
+    return status;
+  }
   Decoder decoder(reply);
   if (!decode(decoder, out) || !decoder.exhausted()) {
     close();
     return fail(StatusCode::Corruption, "the reclaim-expired reply is malformed");
   }
-  return okStatus();
+  return status;
 }
 
 Status SpectrumClient::queryReservation(ReservationId id, SpectrumReservation& out) {
@@ -1062,7 +1097,7 @@ Status SpectrumClient::queryReservations(std::vector<SpectrumReservation>& out) 
   const Status status = call(OpCode::QueryReservations, {}, reply);
   if (!status.ok()) return status;
   Decoder decoder(reply);
-  if (!readList(decoder, out, kMaxReservationListBytes,
+  if (!readList(decoder, out, kMaxReservationList,
                 [](Decoder& source, SpectrumReservation& value) {
                   return decode(source, value);
                 }) ||

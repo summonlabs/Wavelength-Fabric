@@ -12,6 +12,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <iostream>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -37,12 +38,12 @@ struct Options {
   std::int64_t giveUpAt{0};
   std::int64_t requestedAt{0};
   std::int64_t leaseSeconds{600};
-  std::int64_t windowLow{-1};
-  std::int64_t windowHigh{-1};
+  std::optional<std::int64_t> windowLow;
+  std::optional<std::int64_t> windowHigh;
   std::uint64_t eligibilityGeneration{1};
   std::uint64_t reservationGeneration{1};
-  std::uint64_t fenceEpoch{0};
-  std::uint64_t fenceIncarnation{0};
+  std::optional<std::uint64_t> fenceEpoch;
+  std::optional<std::uint64_t> fenceIncarnation;
   std::vector<std::uint64_t> domains;
   bool abandon{false};
 };
@@ -100,11 +101,17 @@ struct Options {
   return !domains.empty();
 }
 
-void writeResult(const std::string& path, const std::string& text) {
+// The result file is the only answer of this program, so a result that cannot
+// be written is a failure of its own.
+bool writeResult(const std::string& path, const std::string& text) {
   std::FILE* handle = std::fopen(path.c_str(), "wb");
-  if (handle == nullptr) return;
-  std::fwrite(text.data(), 1, text.size(), handle);
-  std::fclose(handle);
+  bool written = handle != nullptr;
+  if (written) {
+    written = std::fwrite(text.data(), 1, text.size(), handle) == text.size();
+    written = std::fclose(handle) == 0 && written;
+  }
+  if (!written) std::cerr << "cannot write the result to " << path << "\n";
+  return written;
 }
 
 [[nodiscard]] std::string sanitise(std::string value) {
@@ -154,7 +161,9 @@ void writeResult(const std::string& path, const std::string& text) {
       if (!next(value) || !parseUnsigned(value, parsed)) return false;
       options.gridGeneration = parsed;
     } else if (argument == "--slots") {
-      if (!next(value) || !parseUnsigned(value, parsed) || parsed == 0) return false;
+      if (!next(value) || !parseUnsigned(value, parsed) || parsed == 0 || parsed > 0xFFFF'FFFFull) {
+        return false;
+      }
       options.slots = static_cast<std::uint32_t>(parsed);
     } else if (argument == "--start-at") {
       if (!next(value) || !parseSigned(value, signedValue)) return false;
@@ -195,6 +204,13 @@ void writeResult(const std::string& path, const std::string& text) {
       return false;
     }
   }
+  // A window that is incomplete or empty is refused: dropping it would allocate
+  // outside of it.
+  if ((options.windowLow || options.windowHigh) &&
+      (!options.windowLow || !options.windowHigh || *options.windowLow < 0 ||
+       *options.windowHigh <= *options.windowLow)) {
+    return false;
+  }
   return options.port != 0 && !options.out.empty() && !options.domains.empty();
 }
 
@@ -223,9 +239,9 @@ int main(int argc, char** argv) {
   }
 
   wavelength_fabric::ControllerFence fence = description.fence;
-  if (options.fenceEpoch != 0) fence.epoch = wavelength_fabric::ControllerEpoch(options.fenceEpoch);
-  if (options.fenceIncarnation != 0) {
-    fence.incarnation = wavelength_fabric::ControllerIncarnation(options.fenceIncarnation);
+  if (options.fenceEpoch) fence.epoch = wavelength_fabric::ControllerEpoch(*options.fenceEpoch);
+  if (options.fenceIncarnation) {
+    fence.incarnation = wavelength_fabric::ControllerIncarnation(*options.fenceIncarnation);
   }
 
   wavelength_fabric::SpectrumRequest request;
@@ -251,9 +267,9 @@ int main(int argc, char** argv) {
   request.requestedAt = wavelength_fabric::Instant::fromNanos(options.requestedAt);
   request.policyGeneration = wavelength_fabric::PolicyGeneration(1);
   request.priorityGeneration = wavelength_fabric::PriorityGeneration(1);
-  if (options.windowLow >= 0 && options.windowHigh > options.windowLow) {
+  if (options.windowLow && options.windowHigh) {
     request.frequencyWindows.push_back(
-        wavelength_fabric::FrequencyRange{options.windowLow, options.windowHigh});
+        wavelength_fabric::FrequencyRange{*options.windowLow, *options.windowHigh});
   }
   request.eligibilityAuthority.generation =
       wavelength_fabric::EligibilityAuthorityGeneration(options.eligibilityGeneration);
@@ -321,6 +337,5 @@ int main(int argc, char** argv) {
   if (!decision.explanation.reasons.empty()) {
     text += "reason=" + sanitise(decision.explanation.reasons.front()) + "\n";
   }
-  writeResult(options.out, text);
-  return 0;
+  return writeResult(options.out, text) ? 0 : 3;
 }

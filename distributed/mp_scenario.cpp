@@ -626,11 +626,19 @@ int main(int argc, char** argv) {
                  "the abandoning client died immediately after sending the request");
   }
   {
+    // The abandoning client does not wait for the reply, so the server may still
+    // be at the commit when that process has already ended.
     std::vector<SpectrumReservation> after;
-    report.check(restarted.client.queryReservations(after).ok(), "the table is readable");
-    const auto committed = std::find_if(after.begin(), after.end(), [](const SpectrumReservation& r) {
-      return r.requestId == AllocationRequestId(9);
-    });
+    bool readable = true;
+    auto committed = after.end();
+    for (int attempt = 0; attempt < 1200 && readable && committed == after.end(); ++attempt) {
+      if (attempt > 0) std::this_thread::sleep_for(std::chrono::milliseconds(5));
+      readable = restarted.client.queryReservations(after).ok();
+      committed = std::find_if(after.begin(), after.end(), [](const SpectrumReservation& r) {
+        return r.requestId == AllocationRequestId(9);
+      });
+    }
+    report.check(readable, "the table is readable");
     report.check(committed != after.end(),
                  "the durable commit survived the lost acknowledgement");
     if (committed != after.end()) {

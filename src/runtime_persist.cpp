@@ -11,11 +11,20 @@
 #include <string>
 #include <system_error>
 #include <thread>
+#include <type_traits>
 #include <vector>
 
 #ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
 #include <io.h>
+#include <windows.h>
 #else
+#include <fcntl.h>
 #include <unistd.h>
 #endif
 
@@ -76,12 +85,66 @@ void appendRecord(Encoder& body, RecordKind kind, const std::vector<std::uint8_t
   body.bytes(payload);
 }
 
-void syncFile(std::FILE* handle) {
+// The state path is written with fopen, which reads it in the system code page.
+// GCC's library takes a narrow path as UTF-8 instead and throws for others.
+[[nodiscard]] std::filesystem::path nativePath(const std::string& path) {
 #ifdef _WIN32
-  ::_commit(::_fileno(handle));
+  const int length = static_cast<int>(path.size());
+  const int wide = ::MultiByteToWideChar(CP_ACP, 0, path.data(), length, nullptr, 0);
+  std::wstring text(static_cast<std::size_t>(wide > 0 ? wide : 0), L'\0');
+  if (wide > 0) ::MultiByteToWideChar(CP_ACP, 0, path.data(), length, text.data(), wide);
+  return std::filesystem::path(text);
 #else
-  ::fsync(::fileno(handle));
+  return std::filesystem::path(path);
 #endif
+}
+
+[[nodiscard]] bool syncFile(std::FILE* handle) {
+  // What is still in the stream buffer is not covered by the system call.
+  if (std::fflush(handle) != 0) return false;
+#ifdef _WIN32
+  return ::_commit(::_fileno(handle)) == 0;
+#else
+  return ::fsync(::fileno(handle)) == 0;
+#endif
+}
+
+#ifndef _WIN32
+// A rename is durable once the directory that holds the name is flushed.
+[[nodiscard]] bool syncDirectoryOf(const std::string& path) {
+  const std::filesystem::path parent = std::filesystem::path(path).parent_path();
+  const int descriptor = ::open(parent.empty() ? "." : parent.c_str(), O_RDONLY);
+  if (descriptor < 0) return false;
+  const bool synced = ::fsync(descriptor) == 0;
+  ::close(descriptor);
+  return synced;
+}
+#endif
+
+// Two live claims on one domain, with the guard band the allocator applies:
+// each range is expanded by the larger of the two.
+[[nodiscard]] bool claimsConflict(const SpectrumReservation& left,
+                                  const SpectrumReservation& right) noexcept {
+  const std::int64_t guard = std::max(left.guardBandMhz, right.guardBandMhz);
+  return frequencyConflict(left.frequency, guard, right.frequency, guard);
+}
+
+// True when two of these reservations, all live on one domain, conflict. In
+// ascending order of frequency only close neighbours have to be compared.
+[[nodiscard]] bool anyConflict(std::vector<const SpectrumReservation*>& claims) {
+  std::sort(claims.begin(), claims.end(),
+            [](const SpectrumReservation* left, const SpectrumReservation* right) {
+              return left->frequency.lowMhz < right->frequency.lowMhz;
+            });
+  for (std::size_t index = 0; index < claims.size(); ++index) {
+    for (std::size_t next = index + 1; next < claims.size(); ++next) {
+      if (claims[next]->frequency.lowMhz >= claims[index]->frequency.highMhz + kMaxGuardBandMhz) {
+        break;
+      }
+      if (claimsConflict(*claims[index], *claims[next])) return true;
+    }
+  }
+  return false;
 }
 
 [[nodiscard]] std::string loadFailure(const char* what) { return std::string(what); }
@@ -101,7 +164,9 @@ Status encodeState(const RuntimeState& state, std::vector<std::uint8_t>& out) {
     payload.u64(state.runtimeGeneration.raw());
     payload.u64(state.recoveryGeneration.raw());
     payload.u64(state.nextReservationId.raw());
-    payload.u64(state.auditSequence.raw());
+    // The flush of this image is recorded after it was written; its sequence is
+    // taken already, so that no later runtime gives it to another record.
+    payload.u64(state.auditSequence.raw() + 1);
     payload.i64(state.lastActivityAt.nanos());
     payload.u64(state.config.controller.raw());
     payload.u64(state.authority.eligibilityGeneration.raw());
@@ -113,9 +178,21 @@ Status encodeState(const RuntimeState& state, std::vector<std::uint8_t>& out) {
     records += 1;
   }
 
+  // A record that could not be read back would make the whole image unloadable,
+  // so it is refused here, while the previous image still stands.
+  Status refused = okStatus();
   const auto emit = [&](RecordKind kind, const auto& value) -> void {
     Encoder payload;
     encode(payload, value);
+    std::remove_cvref_t<decltype(value)> check;
+    Decoder reader(payload.buffer());
+    if (payload.overflowed() || !decode(reader, check) || !reader.exhausted()) {
+      refused = fail(StatusCode::Overflow,
+                     "record " + std::to_string(records + 1) + " (kind " +
+                         std::to_string(static_cast<unsigned>(kind)) +
+                         ") exceeds what durable state can hold");
+      return;
+    }
     appendRecord(body, kind, payload.take());
     records += 1;
   };
@@ -131,6 +208,7 @@ Status encodeState(const RuntimeState& state, std::vector<std::uint8_t>& out) {
   for (const auto& entry : state.reservations) emit(RecordKind::Reservation, entry.second);
   for (const AuditRecord& record : state.audit) emit(RecordKind::Audit, record);
 
+  if (!refused.ok()) return refused;
   if (body.overflowed()) {
     return fail(StatusCode::Overflow, "encoded state exceeded the encoder bound");
   }
@@ -323,7 +401,11 @@ bool decodeState(std::span<const std::uint8_t> bytes, RuntimeState& out, Recover
                   record.u64(auditSequence) && record.i64(lastActivity) &&
                   record.u64(controller) && record.u64(eligibility) && record.u64(reservation) &&
                   record.u64(activation) && record.u64(release) && record.exhausted();
-        if (decoded && (version != kPersistenceFormatVersion || recordReserved != 0)) {
+        if (decoded && (version != kPersistenceFormatVersion || recordReserved != 0 ||
+                        sawMetadata || epoch > kMaxFenceValue || incarnation > kMaxFenceValue ||
+                        eligibility > kMaxFenceValue || reservation > kMaxFenceValue ||
+                        activation > kMaxFenceValue || release > kMaxFenceValue ||
+                        nextReservation == 0)) {
           decoded = false;
         }
         if (decoded) {
@@ -345,7 +427,7 @@ bool decodeState(std::span<const std::uint8_t> bytes, RuntimeState& out, Recover
       }
       case RecordKind::Grid: {
         ChannelGrid value;
-        decoded = decode(record, value) && record.exhausted() && value.id.valid() &&
+        decoded = decode(record, value) && record.exhausted() && validateGrid(value).ok() &&
                   grids.emplace(value.id, value).second;
         break;
       }
@@ -400,6 +482,7 @@ bool decodeState(std::span<const std::uint8_t> bytes, RuntimeState& out, Recover
     }
 
     if (!decoded) {
+      report.recordsRejected += 1;
       report.diagnostics.push_back("state record " + std::to_string(seenRecords) +
                                    " (kind " + std::to_string(kindValue) +
                                    ") is malformed or duplicated");
@@ -427,7 +510,9 @@ bool decodeState(std::span<const std::uint8_t> bytes, RuntimeState& out, Recover
                                    " that is not present in the state");
       return false;
     }
-    if (gridIt->second.generation != domain.gridGeneration) {
+    // A grid may have been superseded after the domain was registered: the domain
+    // is stale then, not damaged. A generation the grid never had is damage.
+    if (gridIt->second.generation < domain.gridGeneration) {
       report.diagnostics.push_back("domain " + typedToken("domain", domain.id) +
                                    " has a grid generation that does not match");
       return false;
@@ -454,9 +539,23 @@ bool decodeState(std::span<const std::uint8_t> bytes, RuntimeState& out, Recover
       report.diagnostics.push_back("capability references a domain that is not present");
       return false;
     }
+    if (capability.domainGeneration > domainIt->second.generation) {
+      report.diagnostics.push_back("capability names a domain generation that does not exist");
+      return false;
+    }
+    // A capability of an older domain generation is stale and may name another grid.
+    if (capability.domainGeneration < domainIt->second.generation) continue;
     if (capability.grid != domainIt->second.grid ||
         capability.gridGeneration != domainIt->second.gridGeneration) {
       report.diagnostics.push_back("capability grid does not match its domain grid");
+      return false;
+    }
+    const ChannelGrid& grid = grids.at(capability.grid);
+    if (capability.support == SpectrumSupport::Supported &&
+        capability.gridGeneration == grid.generation &&
+        !slotRangeInGrid(grid, SlotRange{capability.firstAllocatableSlot,
+                                         capability.allocatableSlots})) {
+      report.diagnostics.push_back("capability window leaves its grid");
       return false;
     }
   }
@@ -477,11 +576,28 @@ bool decodeState(std::span<const std::uint8_t> bytes, RuntimeState& out, Recover
                                      " references a domain that is not present");
         return false;
       }
-      if (domainIt->second.generation != reservation.domainGenerations[index]) {
+      if (domainIt->second.generation < reservation.domainGenerations[index]) {
         report.diagnostics.push_back("reservation " + typedToken("reservation", reservation.id) +
                                      " names a domain generation that does not match the state");
         return false;
       }
+    }
+    const auto gridIt = grids.find(reservation.grid);
+    if (reservation.domains.empty() || reservation.slots.empty() ||
+        std::find(reservation.domains.begin(), reservation.domains.end(),
+                  reservation.anchorDomain) == reservation.domains.end() ||
+        gridIt == grids.end() || gridIt->second.generation < reservation.gridGeneration) {
+      report.diagnostics.push_back("reservation " + typedToken("reservation", reservation.id) +
+                                   " does not name the spectrum it owns");
+      return false;
+    }
+    FrequencyRange owned;
+    if (gridIt->second.generation == reservation.gridGeneration &&
+        (!frequencyOfSlotRange(gridIt->second, reservation.slots, owned) ||
+         owned != reservation.frequency)) {
+      report.diagnostics.push_back("reservation " + typedToken("reservation", reservation.id) +
+                                   " has a frequency range that does not match its slots");
+      return false;
     }
     if (reservation.updatedAt > checkAt) checkAt = reservation.updatedAt;
     if (reservation.id.raw() >= out.nextReservationId.raw()) {
@@ -492,17 +608,18 @@ bool decodeState(std::span<const std::uint8_t> bytes, RuntimeState& out, Recover
 
   // No two reservations that are simultaneously live may overlap. This is the
   // core ownership invariant and it is re-proved on every load.
-  std::vector<const SpectrumReservation*> liveOnes;
+  std::map<SpectrumDomainId, std::vector<const SpectrumReservation*>> liveOnes;
   for (const auto& entry : reservations) {
-    if (isLiveAt(entry.second, checkAt)) liveOnes.push_back(&entry.second);
+    if (!isLiveAt(entry.second, checkAt)) continue;
+    for (const SpectrumDomainId domain : entry.second.domains) {
+      liveOnes[domain].push_back(&entry.second);
+    }
   }
-  for (std::size_t left = 0; left < liveOnes.size(); ++left) {
-    for (std::size_t right = left + 1; right < liveOnes.size(); ++right) {
-      if (reservationsConflict(*liveOnes[left], *liveOnes[right])) {
-        report.diagnostics.push_back(
-            "state contains two conflicting live reservations; refusing to load it");
-        return false;
-      }
+  for (auto& entry : liveOnes) {
+    if (anyConflict(entry.second)) {
+      report.diagnostics.push_back(
+          "state contains two conflicting live reservations; refusing to load it");
+      return false;
     }
   }
 
@@ -538,7 +655,7 @@ Status writeStateFile(const std::string& path, const std::vector<std::uint8_t>& 
   if (path.empty()) return fail(StatusCode::InvalidArgument, "no state path configured");
   const std::string temporary = path + ".tmp";
   std::error_code ignored;
-  std::filesystem::remove(temporary, ignored);
+  std::filesystem::remove(nativePath(temporary), ignored);
 
   std::FILE* handle = std::fopen(temporary.c_str(), "wb");
   if (handle == nullptr) {
@@ -547,12 +664,12 @@ Status writeStateFile(const std::string& path, const std::vector<std::uint8_t>& 
   const std::size_t written = std::fwrite(bytes.data(), 1, bytes.size(), handle);
   if (written != bytes.size()) {
     std::fclose(handle);
-    std::filesystem::remove(temporary, ignored);
+    std::filesystem::remove(nativePath(temporary), ignored);
     return fail(StatusCode::IoError, "short write to " + temporary);
   }
-  if (fsync) syncFile(handle);
-  if (std::fclose(handle) != 0) {
-    std::filesystem::remove(temporary, ignored);
+  const bool synced = !fsync || syncFile(handle);
+  if (std::fclose(handle) != 0 || !synced) {
+    std::filesystem::remove(nativePath(temporary), ignored);
     return fail(StatusCode::IoError, "cannot flush " + temporary);
   }
   // While a reader has the state file open (an inspection, an antivirus or
@@ -562,14 +679,17 @@ Status writeStateFile(const std::string& path, const std::vector<std::uint8_t>& 
   std::error_code error;
   for (int attempt = 0;; ++attempt) {
     error.clear();
-    std::filesystem::rename(temporary, path, error);
+    std::filesystem::rename(nativePath(temporary), nativePath(path), error);
     if (!error) break;
 #if defined(_WIN32)
     // ERROR_ACCESS_DENIED, ERROR_SHARING_VIOLATION and ERROR_LOCK_VIOLATION.
     std::error_code kind;
-    const bool transient = error.category() == std::system_category() &&
-                           (error.value() == 5 || error.value() == 32 || error.value() == 33) &&
-                           !std::filesystem::is_directory(path, kind);
+    // GCC's library reports the same refusals as permission_denied or io_error.
+    const bool refused =
+        error.category() == std::system_category()
+            ? error.value() == 5 || error.value() == 32 || error.value() == 33
+            : error == std::errc::permission_denied || error == std::errc::io_error;
+    const bool transient = refused && !std::filesystem::is_directory(nativePath(path), kind);
 #else
     const bool transient = false;
 #endif
@@ -577,10 +697,15 @@ Status writeStateFile(const std::string& path, const std::vector<std::uint8_t>& 
     std::this_thread::sleep_for(std::chrono::milliseconds(20));
   }
   if (error) {
-    std::filesystem::remove(temporary, ignored);
+    std::filesystem::remove(nativePath(temporary), ignored);
     return fail(StatusCode::IoError,
                 "cannot publish " + path + ": " + error.message());
   }
+#ifndef _WIN32
+  if (fsync && !syncDirectoryOf(path)) {
+    return fail(StatusCode::IoError, "cannot flush the directory of " + path);
+  }
+#endif
   return okStatus();
 }
 
@@ -588,10 +713,15 @@ Status readStateFile(const std::string& path, std::vector<std::uint8_t>& out,
                      std::uint64_t maxBytes) {
   if (path.empty()) return fail(StatusCode::InvalidArgument, "no state path configured");
   std::error_code error;
-  if (!std::filesystem::exists(path, error)) {
+  const std::filesystem::file_type type = std::filesystem::status(nativePath(path), error).type();
+  if (type == std::filesystem::file_type::not_found) {
     return fail(StatusCode::NotFound, "no durable state exists at " + path);
   }
-  const std::uintmax_t size = std::filesystem::file_size(path, error);
+  if (type == std::filesystem::file_type::none) {
+    // Not the same as a missing file: there may be a state that must not be lost.
+    return fail(StatusCode::IoError, "cannot examine " + path + ": " + error.message());
+  }
+  const std::uintmax_t size = std::filesystem::file_size(nativePath(path), error);
   if (error) return fail(StatusCode::IoError, "cannot size " + path + ": " + error.message());
   if (size > maxBytes) {
     return fail(StatusCode::LimitExceeded, "durable state at " + path + " is " +
@@ -709,12 +839,15 @@ RecoveryReport SpectrumRuntime::recover() {
     return report;
   }
 
-  const std::uint64_t nextEpoch = loaded.fence.epoch.raw() + 1;
+  // Above the epoch of the image and above the one this runtime handed out so far.
+  const std::uint64_t nextEpoch =
+      std::max(loaded.fence.epoch.raw(), state.fence.epoch.raw()) + 1;
   if (nextEpoch > kMaxFenceValue) {
     report.status = fail(StatusCode::LimitExceeded, "controller epoch space is exhausted");
     return report;
   }
 
+  detail::RuntimeState previous = state;
   state.grids = std::move(loaded.grids);
   state.spans = std::move(loaded.spans);
   state.ports = std::move(loaded.ports);
@@ -753,6 +886,14 @@ RecoveryReport SpectrumRuntime::recover() {
   }
 
   detail::rebuildIndices(state);
+  // Membership is derived from the exclusion domains; without it no exclusion
+  // would be enforced after a restart.
+  state.domainExclusions.clear();
+  for (const auto& entry : state.exclusionDomains) {
+    for (const SpectrumDomainId member : entry.second.members) {
+      state.domainExclusions[member].push_back(entry.first);
+    }
+  }
   detail::appendAudit(state, AuditKind::RecoveryPerformed, systemNow(),
                       AllocationOutcome::Unknown, ReservationId{}, ReservationGeneration{},
                       SpectrumDomainId{}, SlotRange{}, FrequencyRange{},
@@ -760,6 +901,21 @@ RecoveryReport SpectrumRuntime::recover() {
                           " reservation(s) from " + state.config.statePath + " into epoch " +
                           std::to_string(state.fence.epoch.raw()) + " incarnation " +
                           std::to_string(state.fence.incarnation.raw()));
+
+  // The new epoch and the new reservation generations exist only here until they
+  // are saved: a runtime that dies before its first commit would otherwise hand
+  // them out a second time.
+  const Status persisted = detail::persistAfterMutation(state);
+  if (!persisted.ok()) {
+    previous.stats = state.stats;
+    state = std::move(previous);
+    detail::appendAudit(state, AuditKind::PersistenceFailed, systemNow(), AllocationOutcome::Unknown,
+                        ReservationId{}, ReservationGeneration{}, SpectrumDomainId{}, SlotRange{},
+                        FrequencyRange{}, "recovery was not applied: " + persisted.message);
+    report.status = persisted;
+    report.diagnostics.push_back("the recovered state could not be saved: " + persisted.message);
+    return report;
+  }
 
   report.recovered = true;
   report.status = okStatus();

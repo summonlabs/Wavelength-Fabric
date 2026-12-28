@@ -54,9 +54,11 @@ template <class Enum>
 }
 
 template <class T, class EncodeFn>
-void encodeVector(Encoder& out, const std::vector<T>& values, EncodeFn encodeOne) {
-  if (values.size() > kMaxCollectionCount) {
-    out.u32(0);
+void encodeVector(Encoder& out, const std::vector<T>& values, std::uint32_t maxCount,
+                  EncodeFn encodeOne) {
+  if (values.size() > maxCount) {
+    // Written as an empty list the value would come back without its members.
+    out.fail();
     return;
   }
   out.u32(static_cast<std::uint32_t>(values.size()));
@@ -536,7 +538,7 @@ void encode(Encoder& out, const ExclusionDomain& value) {
   out.u64(value.id.raw());
   out.u64(value.generation.raw());
   out.string(value.label);
-  encodeVector(out, value.members,
+  encodeVector(out, value.members, kMaxExclusionDomainMembers,
                [](Encoder& target, const SpectrumDomainId& member) { target.u64(member.raw()); });
   out.i64(value.guardBandMhz);
 }
@@ -664,11 +666,11 @@ bool decode(Decoder& in, SpectrumCapability& value) {
 }
 
 void encode(Encoder& out, const SpectrumConstraints& value) {
-  encodeVector(out, value.excludedSlots,
+  encodeVector(out, value.excludedSlots, kMaxExcludedRanges,
                [](Encoder& target, const SlotRange& range) { encode(target, range); });
-  encodeVector(out, value.excludedFrequencies,
+  encodeVector(out, value.excludedFrequencies, kMaxExcludedRanges,
                [](Encoder& target, const FrequencyRange& range) { encode(target, range); });
-  encodeVector(out, value.mustNotConflictWith,
+  encodeVector(out, value.mustNotConflictWith, kMaxExcludedRanges,
                [](Encoder& target, const ReservationId& id) { target.u64(id.raw()); });
 }
 
@@ -694,16 +696,16 @@ void encode(Encoder& out, const SpectrumRequest& value) {
   out.u64(value.requestGeneration.raw());
   out.u64(value.owner.raw());
   out.u64(value.ownerGeneration.raw());
-  encodeVector(out, value.domains,
+  encodeVector(out, value.domains, kMaxRequestDomains,
                [](Encoder& target, const SpectrumDomainId& id) { target.u64(id.raw()); });
-  encodeVector(out, value.domainGenerations,
+  encodeVector(out, value.domainGenerations, kMaxRequestDomains,
                [](Encoder& target, const SpectrumDomainGeneration& id) { target.u64(id.raw()); });
   out.u64(value.grid.raw());
   out.u64(value.gridGeneration.raw());
   out.u32(value.slots);
   out.u8(static_cast<std::uint8_t>(value.contiguity));
   out.u8(static_cast<std::uint8_t>(value.continuity));
-  encodeVector(out, value.frequencyWindows,
+  encodeVector(out, value.frequencyWindows, kMaxFrequencyWindows,
                [](Encoder& target, const FrequencyRange& range) { encode(target, range); });
   out.i64(value.guardBandMhz);
   out.i64(value.leaseDuration.nanos());
@@ -768,9 +770,9 @@ void encode(Encoder& out, const SpectrumCandidate& value) {
   encode(out, value.slots);
   encode(out, value.frequency);
   out.u8(static_cast<std::uint8_t>(value.eligibility));
-  encodeVector(out, value.conflicts,
+  encodeVector(out, value.conflicts, kMaxConflictCount,
                [](Encoder& target, const ReservationId& id) { target.u64(id.raw()); });
-  encodeVector(out, value.perDomainSlots,
+  encodeVector(out, value.perDomainSlots, kMaxRequestDomains,
                [](Encoder& target, const SlotRange& range) { encode(target, range); });
   out.boolean(value.crossGrid);
   out.string(value.detail);
@@ -804,7 +806,7 @@ bool decode(Decoder& in, SpectrumCandidate& value) {
 
 void encode(Encoder& out, const CandidateSet& value) {
   encode(out, value.status);
-  encodeVector(out, value.candidates,
+  encodeVector(out, value.candidates, kMaxCandidatesPerRequest,
                [](Encoder& target, const SpectrumCandidate& candidate) {
                  encode(target, candidate);
                });
@@ -848,12 +850,12 @@ void encode(Encoder& out, const DecisionExplanation& value) {
   out.u32(static_cast<std::uint32_t>(value.candidatesOmitted & 0xFFFF'FFFFu));
   out.u32(static_cast<std::uint32_t>(value.candidateOrdinal & 0xFFFF'FFFFu));
   encode(out, value.selected);
-  encodeVector(out, value.rejected, [](Encoder& target, const SpectrumCandidate& candidate) {
+  encodeVector(out, value.rejected, kMaxCandidatesPerRequest, [](Encoder& target, const SpectrumCandidate& candidate) {
     encode(target, candidate);
   });
-  encodeVector(out, value.conflicts,
+  encodeVector(out, value.conflicts, kMaxConflictCount,
                [](Encoder& target, const ReservationId& id) { target.u64(id.raw()); });
-  encodeVector(out, value.reasons,
+  encodeVector(out, value.reasons, kMaxReasonCount,
                [](Encoder& target, const std::string& reason) { target.string(reason); });
 }
 
@@ -922,9 +924,9 @@ void encode(Encoder& out, const ReclaimReport& value) {
   encode(out, value.fence);
   out.u32(static_cast<std::uint32_t>(value.scanned & 0xFFFF'FFFFu));
   out.u32(static_cast<std::uint32_t>(value.expired & 0xFFFF'FFFFu));
-  encodeVector(out, value.reclaimed,
+  encodeVector(out, value.reclaimed, kMaxCollectionCount,
                [](Encoder& target, const ReservationId& id) { target.u64(id.raw()); });
-  encodeVector(out, value.lapsed,
+  encodeVector(out, value.lapsed, kMaxCollectionCount,
                [](Encoder& target, const ReservationId& id) { target.u64(id.raw()); });
 }
 
@@ -971,7 +973,7 @@ void encode(Encoder& out, const RecoveryReport& value) {
   out.u32(static_cast<std::uint32_t>(value.reservationsRestored & 0xFFFF'FFFFu));
   out.u32(static_cast<std::uint32_t>(value.auditsRestored & 0xFFFF'FFFFu));
   out.u32(static_cast<std::uint32_t>(value.demotedFromActive & 0xFFFF'FFFFu));
-  encodeVector(out, value.diagnostics,
+  encodeVector(out, value.diagnostics, kMaxDiagnosticCount,
                [](Encoder& target, const std::string& text) { target.string(text); });
 }
 
@@ -1039,16 +1041,16 @@ void encode(Encoder& out, const SpectrumReservation& value) {
   out.u64(value.owner.raw());
   out.u64(value.ownerGeneration.raw());
   out.u8(static_cast<std::uint8_t>(value.state));
-  encodeVector(out, value.domains,
+  encodeVector(out, value.domains, kMaxRequestDomains,
                [](Encoder& target, const SpectrumDomainId& id) { target.u64(id.raw()); });
-  encodeVector(out, value.domainGenerations,
+  encodeVector(out, value.domainGenerations, kMaxRequestDomains,
                [](Encoder& target, const SpectrumDomainGeneration& id) { target.u64(id.raw()); });
   out.u64(value.anchorDomain.raw());
   out.u64(value.grid.raw());
   out.u64(value.gridGeneration.raw());
   encode(out, value.slots);
   encode(out, value.frequency);
-  encodeVector(out, value.perDomainSlots,
+  encodeVector(out, value.perDomainSlots, kMaxRequestDomains,
                [](Encoder& target, const SlotRange& range) { encode(target, range); });
   out.boolean(value.crossGrid);
   out.boolean(value.contiguityRequired);
@@ -1141,7 +1143,7 @@ void encode(Encoder& out, const SpectrumUsage& value) {
   out.u32(value.lapsedReservations);
   out.u32(value.reclaimedReservations);
   out.u32(value.releasedReservations);
-  encodeVector(out, value.freeRuns,
+  encodeVector(out, value.freeRuns, kMaxGridSlots,
                [](Encoder& target, const SlotRange& range) { encode(target, range); });
 }
 

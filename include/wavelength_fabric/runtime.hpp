@@ -159,7 +159,8 @@ class SpectrumRuntime {
   [[nodiscard]] Status release(ReservationId id, ReservationGeneration generation,
                                const ReleaseAuthority& authority, Instant now);
 
-  // Marks every lapsed reservation Expired without returning its spectrum.
+  // Marks every lapsed reservation Expired. It owns no spectrum any more; the
+  // reclamation accounting is a separate step.
   [[nodiscard]] ReclaimReport expireLeases(Instant now);
   // Moves every lapsed reservation to Reclaimed, returning its spectrum to the
   // free pool with exact accounting.

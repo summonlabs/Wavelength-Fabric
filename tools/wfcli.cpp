@@ -264,7 +264,8 @@ class Session {
 
 class LocalSession final : public Session {
  public:
-  explicit LocalSession(const std::string& statePath) : runtime_(makeConfig(statePath)) {}
+  LocalSession(const std::string& statePath, bool committing)
+      : runtime_(makeConfig(statePath, committing)) {}
 
   // Loads durable state when a state path is configured. A missing image is the
   // first run of a durable runtime, not a failure; a rejected image is.
@@ -433,13 +434,14 @@ class LocalSession final : public Session {
   }
 
  private:
-  [[nodiscard]] static wf::RuntimeConfig makeConfig(const std::string& statePath) {
+  [[nodiscard]] static wf::RuntimeConfig makeConfig(const std::string& statePath,
+                                                    bool committing) {
     wf::RuntimeConfig config;
     config.statePath = statePath;
     // With a state path every committed allocation crosses the durable boundary
-    // before the allocating call returns. Every other change is persisted by
-    // the "save" command.
-    config.durableCommits = !statePath.empty();
+    // before the allocating call returns. Every other change is written once,
+    // when its command succeeded, and an inspection never writes the image.
+    config.durableCommits = committing && !statePath.empty();
     return config;
   }
 
@@ -1437,22 +1439,18 @@ int commandRelease(Session& session, const Command& command) {
 // Parses the instant a sweep runs at: the trailing @<nanos> instant wins over
 // the positional instant, which wins over the host wall clock.
 [[nodiscard]] bool sweepInstant(const Command& command, wf::Instant& out, std::string& error) {
-  if (command.at.has_value()) {
-    out = *command.at;
-    return true;
-  }
-  if (command.args.empty()) {
-    out = wf::systemNow();
-    return true;
-  }
   if (command.args.size() > 1) {
     error = "a sweep takes at most one positional instant";
     return false;
   }
-  if (!parseInstant(command.args[0], out)) {
+  out = commandInstant(command);
+  if (command.args.empty()) return true;
+  wf::Instant positional;
+  if (!parseInstant(command.args[0], positional)) {
     error = "the sweep instant must be a non-negative integer number of nanoseconds";
     return false;
   }
+  if (!command.at.has_value()) out = positional;
   return true;
 }
 
@@ -1934,12 +1932,16 @@ int main(int argc, char** argv) {
       if (mode != "local") {
         return usageError("--state is a local-mode option; a server owns its own durable state");
       }
+      if (value.empty()) return usageError("--state requires a path");
+      if (!statePath.empty()) return usageError("--state is given more than once");
       statePath = std::string(value);
     } else if (option == "--host") {
       if (mode != "server") return usageError("--host is a server-mode option");
+      if (!host.empty()) return usageError("--host is given more than once");
       host = std::string(value);
     } else {
       if (mode != "server") return usageError("--port is a server-mode option");
+      if (port != 0) return usageError("--port is given more than once");
       if (!parseU16(value, port) || port == 0) {
         return usageError("--port must be a port number in [1, 65535]");
       }
@@ -1975,7 +1977,8 @@ int main(int argc, char** argv) {
 
   std::unique_ptr<Session> session;
   if (mode == "local") {
-    std::unique_ptr<LocalSession> local(new LocalSession(statePath));
+    std::unique_ptr<LocalSession> local(
+        new LocalSession(statePath, command.name == "allocate"));
     // "recover" performs the recovery itself, so it must not be loaded twice.
     if (command.name != "recover") {
       wf::RecoveryReport report;

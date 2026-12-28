@@ -20,9 +20,11 @@
 #else
 #include <arpa/inet.h>
 #include <cerrno>
+#include <fcntl.h>
+#include <netdb.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
-#include <sys/select.h>
+#include <poll.h>
 #include <sys/socket.h>
 #include <sys/types.h>
 #include <time.h>
@@ -36,6 +38,7 @@
 #include <mutex>
 #include <string>
 #include <string_view>
+#include <utility>
 
 // Blocking IPv4 stream transport over the loopback interface.
 //
@@ -136,6 +139,17 @@ std::mutex& socketMutex() noexcept {
   return okStatus();
 }
 
+// A child process must not receive this process's sockets: it would keep a port
+// or a connection open after its owner closed it. Best effort, like the handle
+// list ChildProcess::start passes.
+void keepFromChildren(NativeSocket socket) noexcept {
+#ifdef _WIN32
+  (void)::SetHandleInformation(reinterpret_cast<HANDLE>(socket), HANDLE_FLAG_INHERIT, 0);
+#else
+  (void)::fcntl(socket, F_SETFD, FD_CLOEXEC);
+#endif
+}
+
 // Idempotent start-up for the entry points that need a live subsystem.
 [[nodiscard]] Status ensureSockets() {
   std::atomic<std::uint32_t>& count = socketRefCount();
@@ -225,6 +239,7 @@ Status listenTcp(const ListenOptions& options, Socket& out, std::uint16_t& bound
   const NativeSocket handle = ::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
   if (handle == kInvalidNativeSocket) return socketFailure("socket");
   Socket owner(toHandle(handle));
+  keepFromChildren(handle);
 #ifdef _WIN32
   // SO_REUSEADDR on Windows lets a second socket bind a port that is still
   // listening; exclusive use makes that second bind fail instead.
@@ -267,22 +282,28 @@ Status acceptTcp(const Socket& listener, std::uint32_t pollMillis, Socket& out,
     return fail(StatusCode::InvalidArgument, "accept requires an open listening socket");
   }
   const NativeSocket handle = fromHandle(listener.handle());
+#ifdef _WIN32
   fd_set readable;
   FD_ZERO(&readable);
   FD_SET(handle, &readable);
   timeval timeout{};
   timeout.tv_sec = static_cast<long>(pollMillis / 1000u);
   timeout.tv_usec = static_cast<long>((pollMillis % 1000u) * 1000u);
-  const int ready =
-      ::select(static_cast<int>(listener.handle()) + 1, &readable, nullptr, nullptr, &timeout);
+  const int ready = ::select(0, &readable, nullptr, nullptr, &timeout);
+#else
+  // poll, not select: a descriptor above FD_SETSIZE does not fit an fd_set.
+  pollfd readable{};
+  readable.fd = handle;
+  readable.events = POLLIN;
+  const int ready = ::poll(&readable, 1, pollMillis > 0x7FFF'FFFFu ? 0x7FFF'FFFF
+                                                                  : static_cast<int>(pollMillis));
+#endif
   if (ready == 0) return fail(StatusCode::Unavailable, "accept poll timed out");
   if (ready < 0) {
-#ifdef _WIN32
-    return socketFailure("select");
-#else
+#ifndef _WIN32
     if (errno == EINTR) return fail(StatusCode::Unavailable, "accept poll was interrupted");
-    return socketFailure("select");
 #endif
+    return socketFailure("waiting for a connection");
   }
   sockaddr_in remote{};
   SockLen remoteLength = static_cast<SockLen>(sizeof(remote));
@@ -290,6 +311,7 @@ Status acceptTcp(const Socket& listener, std::uint32_t pollMillis, Socket& out,
       ::accept(handle, reinterpret_cast<sockaddr*>(&remote), &remoteLength);
   if (accepted == kInvalidNativeSocket) return socketFailure("accept");
   Socket owner(toHandle(accepted));
+  keepFromChildren(accepted);
   char text[INET_ADDRSTRLEN] = {};
   if (::inet_ntop(AF_INET, &remote.sin_addr, text, static_cast<NameLen>(sizeof(text))) != nullptr) {
     peer.assign(text);
@@ -345,6 +367,7 @@ Status connectTcp(const std::string& host, std::uint16_t port, Socket& out) {
   const NativeSocket handle = ::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
   if (handle == kInvalidNativeSocket) return socketFailure("socket");
   Socket owner(toHandle(handle));
+  keepFromChildren(handle);
   if (::connect(handle, reinterpret_cast<const sockaddr*>(&remote),
                 static_cast<SockLen>(sizeof(remote))) != 0) {
     return socketFailure("connect");

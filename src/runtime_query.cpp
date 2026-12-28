@@ -1,5 +1,6 @@
 #include <algorithm>
 #include <cstddef>
+#include <cstdint>
 #include <optional>
 #include <vector>
 
@@ -57,6 +58,22 @@ void mergeRanges(std::vector<SlotRange>& ranges) {
   return total;
 }
 
+// Slots of a grid that a frequency range occupies, clipped to the grid. For a
+// range that was allocated on this grid these are exactly the allocated slots.
+[[nodiscard]] SlotRange occupiedSlots(const ChannelGrid& grid, FrequencyRange range) {
+  std::int64_t low = 0;
+  std::int64_t high = 0;
+  if (range.empty() || grid.slotWidthMhz <= 0 || subOverflow(range.lowMhz, grid.anchorMhz, low) ||
+      subOverflow(range.highMhz, grid.anchorMhz, high)) {
+    return SlotRange{};
+  }
+  const std::int64_t count = grid.slotCount;
+  const std::int64_t first = std::clamp(floorDiv(low, grid.slotWidthMhz), std::int64_t{0}, count);
+  const std::int64_t end = std::clamp(ceilDiv(high, grid.slotWidthMhz), std::int64_t{0}, count);
+  if (end <= first) return SlotRange{};
+  return SlotRange{static_cast<std::uint32_t>(first), static_cast<std::uint32_t>(end - first)};
+}
+
 [[nodiscard]] bool computeUsage(const detail::RuntimeState& state, SpectrumDomainId id, Instant now,
                                 SpectrumUsage& out) {
   const auto domainIt = state.domains.find(id);
@@ -94,13 +111,14 @@ void mergeRanges(std::vector<SlotRange>& ranges) {
       const auto reservationIt = state.reservations.find(reservationId);
       if (reservationIt == state.reservations.end()) continue;
       const SpectrumReservation& reservation = reservationIt->second;
-      const auto position =
-          std::find(reservation.domains.begin(), reservation.domains.end(), id);
-      if (position == reservation.domains.end()) continue;
-      const std::size_t index = static_cast<std::size_t>(position - reservation.domains.begin());
-      SlotRange range = reservation.slots;
-      if (index < reservation.perDomainSlots.size()) range = reservation.perDomainSlots[index];
-      if (range.empty()) continue;
+      if (std::find(reservation.domains.begin(), reservation.domains.end(), id) ==
+          reservation.domains.end()) {
+        continue;
+      }
+      // The slot numbers of the commit belong to the grid of the commit. The
+      // domain may have been registered on another one since, while the
+      // frequency range is absolute.
+      const SlotRange range = occupiedSlots(grid, reservation.frequency);
       if (!reservation.lease.validAt(now)) {
         lapsed.push_back(range);
         continue;
@@ -118,7 +136,6 @@ void mergeRanges(std::vector<SlotRange>& ranges) {
   out.activeSlots = coveredSlots(active);
   out.reservedSlots = coveredSlots(reserved);
   out.lapsedSlots = coveredSlots(lapsed);
-  out.freeSlots = window.count > out.liveSlots ? window.count - out.liveSlots : 0;
   out.liveReservations = static_cast<std::uint32_t>(live.size());
   out.activeReservations = static_cast<std::uint32_t>(active.size());
   out.lapsedReservations = static_cast<std::uint32_t>(lapsed.size());
@@ -139,6 +156,8 @@ void mergeRanges(std::vector<SlotRange>& ranges) {
     mergeRanges(blocked);
     for (const SlotRange& cut : blocked) subtractRanges(free, cut);
     mergeRanges(free);
+    // Counted from the runs: live spectrum outside the window takes nothing away.
+    out.freeSlots = coveredSlots(free);
     out.freeRuns = free;
   }
   return true;

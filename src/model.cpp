@@ -35,6 +35,9 @@ namespace {
 constexpr std::size_t kMaxLabelBytes = 256;
 constexpr std::size_t kMaxDetailBytes = 4096;
 
+// Number of slot indices a 32-bit slot number can name.
+constexpr std::uint64_t kSlotIndexSpace = std::uint64_t{1} << 32;
+
 // Ten years in nanoseconds. The lease ceiling is a structural limit on what a
 // single request may reserve, not a policy statement.
 constexpr std::int64_t kMaxLeaseNanos = 3650ll * 24ll * 60ll * 60ll * 1'000'000'000ll;
@@ -291,7 +294,7 @@ Status validateDomain(const SpectrumDomain& domain) {
   if (!domain.id.valid()) return fail(StatusCode::InvalidArgument, "domain id must be non-zero");
   if (!domain.generation.valid())
     return fail(StatusCode::InvalidArgument, "domain generation must be non-zero");
-  if (domain.klass == ResourceClass::Unknown)
+  if (domain.klass == ResourceClass::Unknown || domain.klass > ResourceClass::AbstractDomain)
     return fail(StatusCode::InvalidArgument, "domain resource class must be known");
   if (!domain.grid.valid())
     return fail(StatusCode::InvalidArgument, "domain grid id must be non-zero");
@@ -416,6 +419,19 @@ Status validateCapabilityShape(const SpectrumCapability& capability) {
     return fail(StatusCode::InvalidArgument,
                 "capability detail of " + std::to_string(capability.detail.size()) +
                     " bytes exceeds the maximum of " + std::to_string(kMaxDetailBytes) + " bytes");
+  if (capability.support > SpectrumSupport::Unknown)
+    return fail(StatusCode::InvalidArgument,
+                "capability support state must be unsupported, supported or unknown");
+  // The state container and the wire refuse a longer source, so a publication
+  // that carried one could never be read back.
+  for (const CapabilityEvidence* evidence :
+       {&capability.presenceEvidence, &capability.conversionEvidence}) {
+    if (evidence->source.size() > kMaxLabelBytes)
+      return fail(StatusCode::InvalidArgument,
+                  "capability evidence source of " + std::to_string(evidence->source.size()) +
+                      " bytes exceeds the maximum of " + std::to_string(kMaxLabelBytes) +
+                      " bytes");
+  }
   if (capability.support == SpectrumSupport::Supported) {
     if (!capability.presenceEvidence.usable())
       return fail(StatusCode::InvalidArgument, "supported capability requires explicit evidence");
@@ -426,9 +442,7 @@ Status validateCapabilityShape(const SpectrumCapability& capability) {
                       std::to_string(kMaxGridSlots) + "]");
     // The window is deliberately not range-checked against a grid here: the
     // runtime checks it against the registered grid. Overflow is still refused.
-    std::int64_t windowEnd = 0;
-    if (addOverflow(static_cast<std::int64_t>(capability.firstAllocatableSlot),
-                    static_cast<std::int64_t>(capability.allocatableSlots), windowEnd))
+    if (allocatableWindow(capability).wideEnd() > kSlotIndexSpace)
       return fail(StatusCode::InvalidArgument,
                   "supported capability allocatable window overflows the slot index space");
     if (capability.minTunableMhz < kMinFrequencyMhz)
@@ -560,9 +574,7 @@ Status validateRequestShape(const SpectrumRequest& request) {
     if (range.count == 0)
       return fail(StatusCode::InvalidArgument,
                   "request excluded slot range " + std::to_string(i) + " must not be empty");
-    std::int64_t end = 0;
-    if (addOverflow(static_cast<std::int64_t>(range.first),
-                    static_cast<std::int64_t>(range.count), end))
+    if (range.wideEnd() > kSlotIndexSpace)
       return fail(StatusCode::InvalidArgument, "request excluded slot range " +
                                                    std::to_string(i) +
                                                    " overflows the slot index space");
@@ -613,6 +625,10 @@ Status validateRequestShape(const SpectrumRequest& request) {
     return fail(StatusCode::InvalidArgument, "request eligibility authority token is required");
   if (!request.reservationAuthority.valid())
     return fail(StatusCode::InvalidArgument, "request reservation authority token is required");
+  if (request.continuity > ContinuityRequirement::NotRequired)
+    return fail(StatusCode::InvalidArgument, "request continuity requirement is not a defined value");
+  if (request.contiguity > ContiguityRequirement::NotRequired)
+    return fail(StatusCode::InvalidArgument, "request contiguity requirement is not a defined value");
   if (request.domains.size() > 1 && request.continuity == ContinuityRequirement::Unspecified)
     return fail(StatusCode::InvalidArgument,
                 "continuity must be stated explicitly when a request spans multiple optical "

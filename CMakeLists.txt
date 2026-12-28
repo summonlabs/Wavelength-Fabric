@@ -5,6 +5,8 @@ include(GNUInstallDirs)
 include(CMakePackageConfigHelpers)
 include(CTest)
 
+find_package(Threads REQUIRED)
+
 option(WAVELENGTH_FABRIC_BUILD_TESTS "Build the test suite" ON)
 option(WAVELENGTH_FABRIC_BUILD_EXAMPLES "Build examples" ON)
 option(WAVELENGTH_FABRIC_BUILD_TOOLS "Build CLI tooling" ON)
@@ -78,6 +80,7 @@ set_target_properties(wavelength_fabric PROPERTIES
   POSITION_INDEPENDENT_CODE ON
   EXPORT_NAME WavelengthFabric
 )
+target_link_libraries(wavelength_fabric PUBLIC Threads::Threads)
 target_compile_options(wavelength_fabric PRIVATE ${WF_WARN_FLAGS})
 
 # ---------------------------------------------------------------------------

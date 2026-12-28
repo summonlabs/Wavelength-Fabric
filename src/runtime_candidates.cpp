@@ -1,6 +1,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <map>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -16,6 +17,10 @@ constexpr std::size_t kMaxBlockedIntervals = 1u << 18;
 
 // Caps the number of diagnostic candidates produced for a refusal.
 constexpr std::size_t kMaxDiagnosticCandidates = 8;
+
+// Caps the reasons of one refusal. A decision that crosses the wire may carry
+// at most 256 of them.
+constexpr std::size_t kMaxRefusalReasons = 64;
 
 struct DomainContext {
   SpectrumDomainId id{};
@@ -216,7 +221,7 @@ void subtractRange(std::vector<SlotRange>& out, SlotRange base, SlotRange cut) {
       prep.reason = prep.status.message;
       return prep;
     }
-    if (capability.support == SpectrumSupport::Unknown) {
+    if (capability.support != SpectrumSupport::Supported) {
       prep.status = fail(StatusCode::Unknown,
                          "domain " + typedToken("domain", id) +
                              " has no authoritative spectrum capability (UNKNOWN)");
@@ -256,6 +261,31 @@ void subtractRange(std::vector<SlotRange>& out, SlotRange base, SlotRange cut) {
       prep.outcome = AllocationOutcome::RefusedConversion;
       prep.reason = prep.status.message;
       return prep;
+    }
+  }
+
+  // Every spanned domain receives the same absolute range, so a request across
+  // two members of one exclusion domain would itself hold the overlapping
+  // allocations that the exclusion domain forbids.
+  for (const DomainContext& context : prep.contexts) {
+    const auto exclusions = state.domainExclusions.find(context.id);
+    if (exclusions == state.domainExclusions.end()) continue;
+    for (const ExclusionDomainId exclusionId : exclusions->second) {
+      const auto exclusionIt = state.exclusionDomains.find(exclusionId);
+      if (exclusionIt == state.exclusionDomains.end()) continue;
+      for (const DomainContext& other : prep.contexts) {
+        if (other.id <= context.id || !exclusionDomainContains(exclusionIt->second, other.id)) {
+          continue;
+        }
+        prep.status = fail(StatusCode::Excluded,
+                           "exclusion domain " + typedToken("exclusion", exclusionId) +
+                               " forbids overlapping allocations on " +
+                               typedToken("domain", context.id) + " and " +
+                               typedToken("domain", other.id) + ", but the request spans both");
+        prep.outcome = AllocationOutcome::RefusedExclusion;
+        prep.reason = prep.status.message;
+        return prep;
+      }
     }
   }
 
@@ -406,8 +436,16 @@ void evaluateCandidate(const RuntimeState& state, const SpectrumRequest& request
       return;
     }
 
+    const auto insideWindow = [&]() {
+      if (allocatableWindow(capability).contains(candidate.perDomainSlots[index])) return true;
+      classify(candidate, CandidateEligibility::IneligibleOutsideWindow,
+               "candidate is outside the allocatable window of domain " +
+                   typedToken("domain", context.id));
+      return false;
+    };
     if (!context.conversionRequired) {
       candidate.perDomainSlots[index] = candidate.slots;
+      if (!insideWindow()) return;
       continue;
     }
 
@@ -429,6 +467,7 @@ void evaluateCandidate(const RuntimeState& state, const SpectrumRequest& request
       return;
     }
     candidate.perDomainSlots[index] = mapped;
+    if (!insideWindow()) return;
   }
 
   // Every spanned domain is verified against current ownership, not only the
@@ -446,25 +485,122 @@ void evaluateCandidate(const RuntimeState& state, const SpectrumRequest& request
         return;
       }
     }
-    std::vector<ReservationId> conflicts;
+    // The first blocked domain decides the class; the blockers of the other
+    // domains are named as well, because each of them blocks the candidate.
     bool localExclusion = false;
     if (!crossDomainFree(state, contexts[index].id, domainFrequency, request.guardBandMhz, now,
-                         conflicts, localExclusion)) {
-      candidate.conflicts = conflicts;
+                         candidate.conflicts, localExclusion)) {
       classify(candidate, localExclusion ? CandidateEligibility::IneligibleExcluded
                                          : CandidateEligibility::IneligibleConflict,
                "candidate conflicts with a live reservation on domain " +
                    typedToken("domain", contexts[index].id));
-      return;
     }
+  }
+
+  // Reservations the request names itself. They may live on domains the request
+  // does not span, where the scan above never meets them.
+  for (const ReservationId id : request.constraints.mustNotConflictWith) {
+    const auto reservationIt = state.reservations.find(id);
+    if (reservationIt == state.reservations.end()) continue;
+    const SpectrumReservation& reservation = reservationIt->second;
+    if (!isLiveAt(reservation, now)) continue;
+    const std::int64_t guard = reservation.guardBandMhz > request.guardBandMhz
+                                   ? reservation.guardBandMhz
+                                   : request.guardBandMhz;
+    if (!frequencyConflict(candidate.frequency, guard, reservation.frequency, guard)) continue;
+    if (std::find(candidate.conflicts.begin(), candidate.conflicts.end(), id) ==
+        candidate.conflicts.end()) {
+      candidate.conflicts.push_back(id);
+    }
+    classify(candidate, CandidateEligibility::IneligibleConflict,
+             "candidate conflicts with " + typedToken("reservation", id) +
+                 ", which the request must not conflict with");
+  }
+  if (!candidate.conflicts.empty()) {
+    std::sort(candidate.conflicts.begin(), candidate.conflicts.end());
+    return;
   }
 
   candidate.eligibility = CandidateEligibility::Eligible;
   candidate.detail = "eligible";
 }
 
-void noteReason(Evaluation& evaluation, CandidateEligibility eligibility) {
-  switch (eligibility) {
+// The domain whose grid expresses the slots of the request; when every domain
+// is on another grid, the first one.
+[[nodiscard]] SpectrumDomainId anchorOf(const std::vector<DomainContext>& contexts) {
+  for (const DomainContext& context : contexts) {
+    if (!context.conversionRequired) return context.id;
+  }
+  return contexts.front().id;
+}
+
+// First start at or behind the given one that no excluded range of the request
+// touches. Every excluded range is left in one step.
+[[nodiscard]] std::uint64_t startBehindExclusions(const SpectrumRequest& request,
+                                                  const ChannelGrid& grid, std::uint32_t start) {
+  const SlotRange slots{start, request.slots};
+  std::uint64_t next = start;
+  for (const SlotRange& excluded : request.constraints.excludedSlots) {
+    if (excluded.overlaps(slots) && excluded.wideEnd() > next) next = excluded.wideEnd();
+  }
+  FrequencyRange frequency;
+  if (!frequencyOfSlotRange(grid, slots, frequency)) return next;
+  for (const FrequencyRange& excluded : request.constraints.excludedFrequencies) {
+    SlotRange covered;
+    if (excluded.overlaps(frequency) && outerSlotRange(grid, excluded, covered) &&
+        covered.wideEnd() > next) {
+      next = covered.wideEnd();
+    }
+  }
+  return next;
+}
+
+// The first eligible candidate at or behind a start, in canonical order. Used
+// when the retained list ended before any eligible candidate was met: the bound
+// limits the list, it must not turn a request that fits into a refusal.
+[[nodiscard]] std::optional<SpectrumCandidate> firstEligibleFrom(
+    const RuntimeState& state, const SpectrumRequest& request, const ChannelGrid& requestGrid,
+    const std::vector<DomainContext>& contexts, const std::vector<SlotRange>& freeRuns,
+    std::uint32_t from) {
+  for (const SlotRange& run : freeRuns) {
+    if (run.count < request.slots) continue;
+    const std::uint64_t lastStart = run.wideEnd() - request.slots;
+    std::uint64_t start = run.first > from ? run.first : from;
+    while (start <= lastStart) {
+      const std::uint32_t current = static_cast<std::uint32_t>(start);
+      const std::uint64_t next = startBehindExclusions(request, requestGrid, current);
+      if (next > start) {
+        start = next;
+        continue;
+      }
+      SpectrumCandidate candidate;
+      candidate.anchorDomain = anchorOf(contexts);
+      evaluateCandidate(state, request, requestGrid, contexts, current, candidate);
+      if (isEligible(candidate.eligibility)) return candidate;
+      // The contiguity rule does not depend on the position.
+      if (candidate.eligibility == CandidateEligibility::IneligibleContiguity) return std::nullopt;
+      ++start;
+    }
+  }
+  return std::nullopt;
+}
+
+// True when the placement of a committed reservation satisfies the ranges a
+// request permits and excludes. The replay of the committed request always does.
+[[nodiscard]] bool placementPermitted(const SpectrumReservation& reservation,
+                                      const SpectrumRequest& request) {
+  if (!containsFrequency(request.frequencyWindows, reservation.frequency)) return false;
+  for (const SlotRange& excluded : request.constraints.excludedSlots) {
+    if (excluded.overlaps(reservation.slots)) return false;
+  }
+  for (const FrequencyRange& excluded : request.constraints.excludedFrequencies) {
+    if (excluded.overlaps(reservation.frequency)) return false;
+  }
+  return true;
+}
+
+void noteReason(Evaluation& evaluation, const SpectrumCandidate& candidate) {
+  switch (candidate.eligibility) {
     case CandidateEligibility::IneligibleStaleDomain:
       evaluation.refuse(AllocationOutcome::RefusedStaleGeneration,
                         "a spanned domain or its capability became stale");
@@ -490,8 +626,13 @@ void noteReason(Evaluation& evaluation, CandidateEligibility eligibility) {
                         "the requested channel width is not representable");
       break;
     case CandidateEligibility::IneligibleExcluded:
-      evaluation.refuse(AllocationOutcome::RefusedExclusion,
-                        "an exclusion domain forbids the candidate");
+      if (candidate.conflicts.empty()) {
+        evaluation.refuse(AllocationOutcome::RefusedConstraint,
+                          "the request itself excludes the candidate");
+      } else {
+        evaluation.refuse(AllocationOutcome::RefusedExclusion,
+                          "an exclusion domain forbids the candidate");
+      }
       break;
     case CandidateEligibility::IneligibleContiguity:
       evaluation.refuse(AllocationOutcome::RefusedContiguity,
@@ -585,14 +726,20 @@ bool sameRequestShape(const SpectrumReservation& reservation, const SpectrumRequ
   if (reservation.ownerGeneration != request.ownerGeneration) return false;
   if (reservation.slots.count != request.slots) return false;
   if (reservation.guardBandMhz != request.guardBandMhz) return false;
-  if (reservation.lease.maxRenewals != request.maxRenewals) return false;
+  // A renewal may have tightened the cap that the request stated.
+  if (reservation.lease.maxRenewals != request.maxRenewals) {
+    const bool tightened =
+        reservation.lease.renewalCount > 0 && reservation.lease.maxRenewals != 0 &&
+        (request.maxRenewals == 0 || request.maxRenewals > reservation.lease.maxRenewals);
+    if (!tightened) return false;
+  }
   if (reservation.contiguityRequired != (request.contiguity == ContiguityRequirement::Required)) {
     return false;
   }
   if (reservation.continuityRequired != (request.continuity == ContinuityRequirement::Required)) {
     return false;
   }
-  return true;
+  return placementPermitted(reservation, request);
 }
 
 SpectrumCandidate candidateFromReservation(const SpectrumReservation& reservation) {
@@ -608,8 +755,14 @@ SpectrumCandidate candidateFromReservation(const SpectrumReservation& reservatio
   return candidate;
 }
 
-CandidateSet enumerateWithOutcome(const RuntimeState& state, const SpectrumRequest& request,
-                                 AllocationOutcome& outcome) {
+namespace {
+
+// Enumerates in canonical order. When the bound ended the list before any
+// eligible candidate was met and beyond is given, the search goes on behind the
+// list and beyond receives the first eligible candidate, if there is one.
+[[nodiscard]] CandidateSet enumerateInto(const RuntimeState& state, const SpectrumRequest& request,
+                                         AllocationOutcome& outcome,
+                                         std::optional<SpectrumCandidate>* beyond) {
   outcome = AllocationOutcome::Unknown;
   CandidateSet result;
   const Status shape = validateRequestShape(request);
@@ -634,9 +787,11 @@ CandidateSet enumerateWithOutcome(const RuntimeState& state, const SpectrumReque
   const Instant now = request.requestedAt;
 
   // ---- search window inside the request grid ------------------------------
-  std::vector<SlotRange> ranges;
+  // Every spanned domain receives the same range, so the search runs where the
+  // windows of all of them meet.
+  SlotRange common{0, requestGrid.slotCount};
+  bool everyDomainFits = true;
   for (const DomainContext& context : prep.contexts) {
-    if (context.conversionRequired) continue;
     SlotRange window = allocatableWindow(*context.capability);
     if (!slotRangeInGrid(*context.grid, window)) {
       outcome = AllocationOutcome::RefusedUnsupported;
@@ -650,11 +805,11 @@ CandidateSet enumerateWithOutcome(const RuntimeState& state, const SpectrumReque
     const FrequencyRange tunable{context.capability->minTunableMhz,
                                  context.capability->maxTunableMhz};
     SlotRange tunableSlots;
-    if (!innerSlotRange(requestGrid, tunable, tunableSlots)) {
+    if (!innerSlotRange(*context.grid, tunable, tunableSlots)) {
       outcome = AllocationOutcome::RefusedUnsupported;
       result.status = fail(StatusCode::Unsupported,
                            "domain " + typedToken("domain", context.id) +
-                               " has no tunable slot inside the request grid");
+                               " has no tunable slot inside its grid");
       result.complete = false;
       result.summary = result.status.message;
       return result;
@@ -669,8 +824,29 @@ CandidateSet enumerateWithOutcome(const RuntimeState& state, const SpectrumReque
       result.summary = result.status.message;
       return result;
     }
-    ranges.push_back(window);
+    if (context.conversionRequired) {
+      FrequencyRange reach;
+      SlotRange mapped;
+      if (!frequencyOfSlotRange(*context.grid, window, reach) ||
+          !innerSlotRange(requestGrid, reach, mapped)) {
+        mapped = SlotRange{};
+      }
+      window = mapped;
+    }
+    if (window.count < request.slots) everyDomainFits = false;
+    common = intersectRange(common, window);
   }
+  if (everyDomainFits && common.count < request.slots &&
+      request.continuity == ContinuityRequirement::Required) {
+    outcome = AllocationOutcome::RefusedContinuity;
+    result.status = okStatus();
+    result.summary =
+        "the allocatable windows of the spanned domains share no frequency range of the requested "
+        "width";
+    return result;
+  }
+  std::vector<SlotRange> ranges;
+  if (!common.empty()) ranges.push_back(common);
 
   if (!request.frequencyWindows.empty()) {
     std::vector<SlotRange> windowRanges;
@@ -776,7 +952,8 @@ CandidateSet enumerateWithOutcome(const RuntimeState& state, const SpectrumReque
   }
 
   const std::size_t limit = state.config.maxCandidatesPerRequest;
-  std::uint64_t emitted = 0;
+  const SpectrumDomainId anchor = anchorOf(prep.contexts);
+  std::uint32_t resumeAt = 0;
   bool truncated = false;
   for (const SlotRange& run : freeRuns) {
     if (run.count < request.slots) continue;
@@ -784,37 +961,38 @@ CandidateSet enumerateWithOutcome(const RuntimeState& state, const SpectrumReque
     for (std::uint32_t start = run.first; start <= lastStart; ++start) {
       if (result.candidates.size() >= limit) {
         truncated = true;
+        resumeAt = start;
         break;
       }
       SpectrumCandidate candidate;
       candidate.ordinal = result.candidates.size();
-      candidate.anchorDomain = prep.contexts[0].id;
+      candidate.anchorDomain = anchor;
       evaluateCandidate(state, request, requestGrid, prep.contexts, start, candidate);
-      if (isEligible(candidate.eligibility)) {
-        ++result.eligibleCount;
-      } else {
-        ++emitted;
-      }
+      if (isEligible(candidate.eligibility)) ++result.eligibleCount;
       result.candidates.push_back(std::move(candidate));
     }
     if (truncated) break;
   }
-  (void)emitted;
 
   if (truncated) {
     result.complete = false;
     result.omitted = static_cast<std::size_t>(totalStarts - result.candidates.size());
+    if (result.eligibleCount == 0 && beyond != nullptr) {
+      *beyond =
+          firstEligibleFrom(state, request, requestGrid, prep.contexts, freeRuns, resumeAt);
+      if (beyond->has_value()) (*beyond)->ordinal = result.candidates.size();
+    }
   }
 
   // ---- diagnostics when nothing is usable ---------------------------------
   if (result.eligibleCount == 0 && !blockedWindows.empty()) {
     std::size_t produced = 0;
     for (const SlotRange& blockedWindow : blockedWindows) {
-      if (produced >= kMaxDiagnosticCandidates) break;
+      if (produced >= kMaxDiagnosticCandidates || result.candidates.size() >= limit) break;
       if (blockedWindow.count < request.slots) continue;
       SpectrumCandidate candidate;
       candidate.ordinal = result.candidates.size();
-      candidate.anchorDomain = prep.contexts[0].id;
+      candidate.anchorDomain = anchor;
       evaluateCandidate(state, request, requestGrid, prep.contexts, blockedWindow.first, candidate);
       if (isEligible(candidate.eligibility)) ++result.eligibleCount;
       result.candidates.push_back(std::move(candidate));
@@ -829,6 +1007,13 @@ CandidateSet enumerateWithOutcome(const RuntimeState& state, const SpectrumReque
   return result;
 }
 
+}  // namespace
+
+CandidateSet enumerateWithOutcome(const RuntimeState& state, const SpectrumRequest& request,
+                                 AllocationOutcome& outcome) {
+  return enumerateInto(state, request, outcome, nullptr);
+}
+
 CandidateSet enumerate(const RuntimeState& state, const SpectrumRequest& request) {
   AllocationOutcome ignored = AllocationOutcome::Unknown;
   return enumerateWithOutcome(state, request, ignored);
@@ -840,6 +1025,14 @@ Evaluation evaluate(const RuntimeState& state, const SpectrumRequest& request) {
   const Status shape = validateRequestShape(request);
   if (!shape.ok()) {
     evaluation.refuse(AllocationOutcome::RefusedInvalidRequest, shape.message);
+    return evaluation;
+  }
+  const Instant leaseStart =
+      request.notBefore > request.requestedAt ? request.notBefore : request.requestedAt;
+  std::int64_t leaseEnd = 0;
+  if (addOverflow(leaseStart.nanos(), request.leaseDuration.nanos(), leaseEnd)) {
+    evaluation.refuse(AllocationOutcome::RefusedInvalidRequest,
+                      "lease expiry is not representable");
     return evaluation;
   }
 
@@ -900,7 +1093,8 @@ Evaluation evaluate(const RuntimeState& state, const SpectrumRequest& request) {
   }
 
   AllocationOutcome preparedOutcome = AllocationOutcome::Unknown;
-  const CandidateSet candidates = enumerateWithOutcome(state, request, preparedOutcome);
+  std::optional<SpectrumCandidate> beyond;
+  const CandidateSet candidates = enumerateInto(state, request, preparedOutcome, &beyond);
   evaluation.candidatesEnumerated = candidates.candidates.size();
   evaluation.candidatesOmitted = candidates.omitted;
 
@@ -918,16 +1112,24 @@ Evaluation evaluate(const RuntimeState& state, const SpectrumRequest& request) {
     return evaluation;
   }
 
+  if (preparedOutcome == AllocationOutcome::RefusedContinuity) {
+    evaluation.refuse(preparedOutcome, candidates.summary);
+    return evaluation;
+  }
+
+  const auto select = [&](const SpectrumCandidate& candidate) {
+    evaluation.selected = candidate;
+    evaluation.candidateOrdinal = candidate.ordinal;
+    evaluation.eligible = true;
+    evaluation.outcome = AllocationOutcome::Allocated;
+    evaluation.refuse(AllocationOutcome::Allocated,
+                      "allocated " + std::to_string(candidate.slots.count) +
+                          " slot(s) starting at " + std::to_string(candidate.slots.first) +
+                          " on grid " + typedToken("grid", request.grid));
+  };
   for (const SpectrumCandidate& candidate : candidates.candidates) {
     if (isEligible(candidate.eligibility)) {
-      evaluation.selected = candidate;
-      evaluation.candidateOrdinal = candidate.ordinal;
-      evaluation.eligible = true;
-      evaluation.outcome = AllocationOutcome::Allocated;
-      evaluation.refuse(AllocationOutcome::Allocated,
-                        "allocated " + std::to_string(candidate.slots.count) +
-                            " slot(s) starting at " + std::to_string(candidate.slots.first) +
-                            " on grid " + typedToken("grid", request.grid));
+      select(candidate);
       return evaluation;
     }
     ++evaluation.candidatesRejected;
@@ -935,6 +1137,10 @@ Evaluation evaluate(const RuntimeState& state, const SpectrumRequest& request) {
     if (evaluation.rejected.size() < state.config.maxRejectedExplanations) {
       evaluation.rejected.push_back(candidate);
     }
+  }
+  if (beyond.has_value()) {
+    select(*beyond);
+    return evaluation;
   }
 
   AllocationOutcome outcome = AllocationOutcome::RefusedNoCapacity;
@@ -951,8 +1157,13 @@ Evaluation evaluate(const RuntimeState& state, const SpectrumRequest& request) {
   for (const SpectrumCandidate& candidate : candidates.candidates) {
     if (isEligible(candidate.eligibility)) continue;
     if (dominantOutcome(candidate) != outcome) continue;
-    noteReason(evaluation, candidate.eligibility);
-    evaluation.refuse(outcome, candidate.detail);
+    // Each reason once: many candidates are rejected for the same one.
+    if (evaluation.reasons.empty()) noteReason(evaluation, candidate);
+    if (evaluation.reasons.size() >= kMaxRefusalReasons) break;
+    if (std::find(evaluation.reasons.begin(), evaluation.reasons.end(), candidate.detail) ==
+        evaluation.reasons.end()) {
+      evaluation.refuse(outcome, candidate.detail);
+    }
   }
   if (evaluation.reasons.empty()) {
     evaluation.refuse(outcome, "no candidate satisfies the request");

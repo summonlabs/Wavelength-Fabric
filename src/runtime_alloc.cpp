@@ -1,6 +1,7 @@
 #include <algorithm>
 #include <string>
 #include <utility>
+#include <vector>
 
 #include "impl.hpp"
 
@@ -59,7 +60,7 @@ AllocationDecision SpectrumRuntime::allocate(const SpectrumRequest& request) {
   state.stats.candidatesEvaluated += evaluation.candidatesEnumerated;
   if (evaluation.candidatesOmitted > 0) state.stats.enumerationTruncations += 1;
 
-  const Instant at = request.requestedAt.isZero() ? systemNow() : request.requestedAt;
+  const Instant at = request.requestedAt.nanos() <= 0 ? systemNow() : request.requestedAt;
 
   // ---- idempotent replay --------------------------------------------------
   if (evaluation.replay) {
@@ -87,25 +88,42 @@ AllocationDecision SpectrumRuntime::allocate(const SpectrumRequest& request) {
                         evaluation.reasons.empty() ? std::string("refused")
                                                    : evaluation.reasons.front());
     state.stats.allocationsRefused += 1;
-    state.lastActivityAt = at;
     return decision;
   }
 
+  // A request that passed the evaluation and is refused here: nothing changed.
+  const auto refuseCommit = [&](AllocationOutcome outcome, StatusCode code, std::string reason) {
+    decision.outcome = outcome;
+    decision.explanation.outcome = outcome;
+    decision.explanation.selected = SpectrumCandidate{};
+    decision.explanation.reasons.insert(decision.explanation.reasons.begin(), reason);
+    decision.status = fail(code, reason);
+    detail::appendAudit(state, AuditKind::AllocationRefused, at, outcome, ReservationId{},
+                        ReservationGeneration{}, request.domains.front(), SlotRange{},
+                        FrequencyRange{}, std::move(reason));
+    state.stats.allocationsRefused += 1;
+  };
+
+  // ---- lease end ----------------------------------------------------------
+  const Instant start = leaseStart(request);
+  std::int64_t expiryNanos = 0;
+  if (addOverflow(start.nanos(), request.leaseDuration.nanos(), expiryNanos)) {
+    refuseCommit(AllocationOutcome::RefusedInvalidRequest, StatusCode::InvalidArgument,
+                 "lease expiry is not representable");
+    return decision;
+  }
+
+  const detail::OperationMark mark = detail::markOperation(state);
+  std::vector<detail::PrunedReservation> pruned;
+
   // ---- capacity bound -----------------------------------------------------
   if (state.reservations.size() >= state.config.maxReservations) {
-    detail::pruneTerminalReservations(state);
+    detail::pruneTerminalReservations(state, pruned);
     if (state.reservations.size() >= state.config.maxReservations) {
-      decision.outcome = AllocationOutcome::RefusedLimitExceeded;
-      decision.explanation.outcome = decision.outcome;
-      decision.explanation.reasons.insert(
-          decision.explanation.reasons.begin(),
-          "reservation table is at its configured bound of " +
-              std::to_string(state.config.maxReservations) + " records");
-      decision.status = fail(StatusCode::LimitExceeded, decision.explanation.reasons.front());
-      detail::appendAudit(state, AuditKind::AllocationRefused, at, decision.outcome,
-                          ReservationId{}, ReservationGeneration{}, request.domains.front(),
-                          SlotRange{}, FrequencyRange{}, decision.explanation.reasons.front());
-      state.stats.allocationsRefused += 1;
+      detail::restorePrunedReservations(state, pruned);
+      refuseCommit(AllocationOutcome::RefusedLimitExceeded, StatusCode::LimitExceeded,
+                   "reservation table is at its configured bound of " +
+                       std::to_string(state.config.maxReservations) + " records");
       return decision;
     }
   }
@@ -140,21 +158,6 @@ AllocationDecision SpectrumRuntime::allocate(const SpectrumRequest& request) {
   }
 
   // ---- commit -------------------------------------------------------------
-  const Instant start = leaseStart(request);
-  std::int64_t expiryNanos = 0;
-  if (addOverflow(start.nanos(), request.leaseDuration.nanos(), expiryNanos)) {
-    if (superseded) {
-      state.reservations[supersededValue.id] = supersededValue;
-      detail::addLiveReservation(state, supersededValue);
-    }
-    decision.status = fail(StatusCode::InvalidArgument, "lease expiry is not representable");
-    decision.outcome = AllocationOutcome::RefusedInvalidRequest;
-    decision.explanation.outcome = decision.outcome;
-    decision.explanation.reasons.insert(decision.explanation.reasons.begin(),
-                                        "lease expiry is not representable");
-    return decision;
-  }
-
   SpectrumReservation reservation;
   reservation.id = state.nextReservationId;
   state.nextReservationId.bump();
@@ -218,7 +221,7 @@ AllocationDecision SpectrumRuntime::allocate(const SpectrumRequest& request) {
   state.reservations.emplace(committedId, reservation);
   state.requestIndex[request.requestId] = committedId;
   detail::addLiveReservation(state, reservation);
-  state.lastActivityAt = at;
+  detail::noteActivity(state, at);
   state.stats.allocationsCommitted += 1;
   detail::appendAudit(state, AuditKind::AllocationCommitted, at, AllocationOutcome::Allocated,
                       committedId, reservation.generation, reservation.anchorDomain,
@@ -226,8 +229,6 @@ AllocationDecision SpectrumRuntime::allocate(const SpectrumRequest& request) {
                       "committed " + std::to_string(reservation.slots.count) + " slot(s) at " +
                           std::to_string(reservation.slots.first) + " across " +
                           std::to_string(reservation.domains.size()) + " domain(s)");
-  detail::pruneTerminalReservations(state);
-
   decision.status = okStatus();
   decision.reservation = committedId;
   decision.generation = reservation.generation;
@@ -236,6 +237,7 @@ AllocationDecision SpectrumRuntime::allocate(const SpectrumRequest& request) {
 
   // ---- durable commit boundary -------------------------------------------
   if (state.config.durableCommits && !state.config.statePath.empty()) {
+    const AuditSequence recorded = state.auditSequence;
     const Status saved = detail::saveLocked(state);
     if (!saved.ok()) {
       // Roll the commit back exactly. No ownership survives a commit that did
@@ -251,7 +253,8 @@ AllocationDecision SpectrumRuntime::allocate(const SpectrumRequest& request) {
         state.reservations[supersededValue.id] = supersededValue;
         detail::addLiveReservation(state, supersededValue);
       }
-      state.stats.allocationsCommitted -= 1;
+      detail::restorePrunedReservations(state, pruned);
+      detail::withdrawOperation(state, mark, recorded);
       decision.status = saved;
       decision.outcome = AllocationOutcome::Unknown;
       decision.explanation.outcome = AllocationOutcome::Unknown;
@@ -259,6 +262,7 @@ AllocationDecision SpectrumRuntime::allocate(const SpectrumRequest& request) {
       decision.generation = ReservationGeneration{};
       decision.explanation.reservation = ReservationId{};
       decision.explanation.generation = ReservationGeneration{};
+      decision.explanation.selected = SpectrumCandidate{};
       decision.explanation.reasons.insert(
           decision.explanation.reasons.begin(),
           "durable commit failed; the allocation was rolled back and no spectrum is owned: " +

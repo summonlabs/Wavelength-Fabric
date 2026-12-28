@@ -1,3 +1,4 @@
+#include <optional>
 #include <string>
 
 #include "impl.hpp"
@@ -105,6 +106,10 @@ Status SpectrumRuntime::publishCapability(const SpectrumCapability& capability) 
     }
   }
 
+  const detail::OperationMark mark = detail::markOperation(state);
+  const std::optional<SpectrumCapability> replaced =
+      previous != state.capabilities.end() ? std::optional<SpectrumCapability>(previous->second)
+                                           : std::nullopt;
   state.capabilities[capability.domain] = capability;
   detail::appendAudit(state, AuditKind::CapabilityPublished,
                       capability.publishedAt.isZero() ? systemNow() : capability.publishedAt,
@@ -112,7 +117,13 @@ Status SpectrumRuntime::publishCapability(const SpectrumCapability& capability) 
                       capability.domain, allocatableWindow(capability),
                       FrequencyRange{capability.minTunableMhz, capability.maxTunableMhz},
                       describeCapability(capability));
-  return okStatus();
+  return detail::persistRegistration(state, mark, [&] {
+    if (replaced.has_value()) {
+      state.capabilities[capability.domain] = *replaced;
+    } else {
+      state.capabilities.erase(capability.domain);
+    }
+  });
 }
 
 }  // namespace wavelength_fabric

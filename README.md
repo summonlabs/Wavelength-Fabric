@@ -30,7 +30,7 @@ Within its boundary, Wavelength Fabric owns: spectrum and channel capability reg
 A spectrum domain is allocatable only when a controller incarnation has published a capability that says so, with explicit evidence. The runtime distinguishes three states and never collapses them:
 
 - **SUPPORTED** - the domain may carry allocations inside its declared allocatable window and tunable range, and the publication carried a non-zero evidence digest.
-- **UNSUPPORTED** - the domain cannot carry allocations. Every request that spans it is refused with the typed outcome `refused-unsupported`. No synthetic channel is ever created, no candidate is ever emitted for it, and no reservation, usage counter, or statistic is touched by the refusal.
+- **UNSUPPORTED** - the domain cannot carry allocations. Every request that spans it is refused with the typed outcome `refused-unsupported`. No synthetic channel is ever created, no candidate is ever emitted for it, and no reservation, usage counter or commit statistic is touched by the refusal; only the count of refused allocations grows.
 - **UNKNOWN** - no authoritative capability has been established. Requests are refused with `refused-unknown-capability`. UNKNOWN is never treated as SUPPORTED.
 
 Conversion and regeneration capability is never assumed. A request that spans domains on different grids is refused with `refused-conversion` unless every spanned domain published conversion support together with a non-zero evidence digest.
@@ -39,8 +39,8 @@ Conversion and regeneration capability is never assumed. A request that spans do
 
 Four authorities are separate types and separate tokens. A token carries the authority generation together with the controller fence (epoch and incarnation) it was minted under.
 
-- **Eligibility authority** decides whether a request may even be considered. Candidate enumeration checks it.
-- **Reservation authority** decides whether a candidate becomes owned. Only `allocate` checks it, and only a successful commit creates ownership.
+- **Eligibility authority** decides whether a request may even be considered. `allocate` and `explain` check it before the first candidate; `enumerateCandidates` is a read-only preview that requires a token but does not compare it with the current generation and fence.
+- **Reservation authority** decides whether a candidate becomes owned. `allocate` checks it, `explain` predicts that check, and only a successful commit creates ownership.
 - **Activation authority** decides whether an owned reservation becomes active.
 - **Release authority** decides whether owned spectrum is returned.
 
@@ -67,7 +67,7 @@ A **capability publication** binds one domain, at one domain generation, on one 
 
 `enumerateCandidates` is read-only and returns an ordered, bounded list of `SpectrumCandidate` values with the per-domain slot range each one resolves to. Ordering is canonical: by free run in the anchor grid in ascending slot order, then by the candidate's own position. Identical inputs against identical state produce an identical list.
 
-`allocate` commits the **first eligible candidate** in that order. A candidate is eligible only when it is inside the allocatable window and tunable range of every spanned domain, inside every permitted frequency window, clear of every excluded slot and frequency range, clear of every guard band, and clear of every live reservation on the domain or on a member of any exclusion domain that contains it. The candidate list is bounded by `RuntimeConfig::maxCandidatesPerRequest`; a truncated list reports `complete = false` together with the exact number of candidates that were not retained.
+`allocate` commits the **first eligible candidate** in that order. A candidate is eligible only when it is inside the allocatable window and tunable range of every spanned domain, inside one of the permitted frequency windows when the request states any, clear of every excluded slot and frequency range, clear of every guard band, and clear of every live reservation on the domain or on a member of any exclusion domain that contains it. The candidate list is bounded by `RuntimeConfig::maxCandidatesPerRequest`; a truncated list reports `complete = false` together with the exact number of candidates that were not retained. The bound limits the list, not the search: when no retained candidate is eligible, `allocate` and `explain` go on behind the list.
 
 A reservation is created only by a commit. The commit drives the guarded state machine `None -> Requested -> Evaluated -> Committing -> Reserved`. If durable commits are enabled and the state cannot be written, the commit is rolled back exactly: no ownership, no reservation record, and no committed statistic survives a commit that did not cross the durable boundary.
 
@@ -75,17 +75,17 @@ A reservation is created only by a commit. The commit drives the guarded state m
 
 When a request spans more than one optical resource, `ContinuityRequirement` must be stated explicitly; when a channel occupies more than one slot, `ContiguityRequirement` must be stated explicitly. An unstated requirement on such a request is refused as an invalid request rather than guessed.
 
-- `continuity = required` means every spanned domain receives the same absolute frequency range. If the spanned domains are on different grids, the mapped range must be representable exactly, and conversion evidence is required on every spanned domain.
-- `continuity = not-required` means the domains are independent placements of the same channel width.
+- `continuity = required` means every spanned domain receives the same absolute frequency range. If the spanned domains are on different grids, the mapped range must be representable exactly, and conversion evidence is required on every spanned domain. When the allocatable windows of the spanned domains share no range of the requested width, the refusal is `refused-continuity`.
+- `continuity = not-required` means the caller does not depend on a common range. A reservation still carries exactly one frequency range, so every spanned domain receives that range here too.
 - The runtime allocates exactly one contiguous slot range per reservation. `contiguity = not-required` on a domain that permits a fragmented channel is refused with `refused-contiguity`, because a contiguous allocation is not what was asked for; every committed reservation therefore occupies one contiguous range.
 
 ## Exclusion and conflict domains
 
-An **exclusion domain** groups spectrum domains that must not hold overlapping authoritative frequency allocations at the same time, even across different media. It carries a guard band that is enforced between members. Within one domain, two live reservations conflict when their frequency ranges, each expanded by the larger of the two guard bands, overlap. Across members of an exclusion domain, the exclusion guard band is added. Guard bands keep neighbours separated. A conflict refusal names the blocking reservation identities.
+An **exclusion domain** groups spectrum domains that must not hold overlapping authoritative frequency allocations at the same time, even across different media. It carries a guard band that is enforced between members. A single request that spans two members of one exclusion domain is refused with `refused-exclusion`. Within one domain, two live reservations conflict when the frequency range of one, expanded by the larger of the two guard bands, overlaps the range of the other. Across members of an exclusion domain, the exclusion guard band is added. Guard bands keep neighbours separated. A conflict refusal names the blocking reservation identities.
 
 ## Reservation lifecycle
 
-`Reserved -> Activating -> Active -> Deactivating -> Reserved`, with `Renewing`, `Releasing`, `Reclaiming`, `Committing` and `Recovering` as transient states, and `Released`, `Expired`, `Reclaimed`, `Superseded`, `Refused` and `Retired` as terminal states. Illegal transitions are rejected deterministically and the reason names both states.
+`Reserved -> Activating -> Active -> Deactivating -> Reserved`, with `Renewing`, `Releasing`, `Reclaiming`, `Committing` and `Recovering` as transient states, and `Released`, `Reclaimed`, `Superseded`, `Refused` and `Retired` as terminal states. `Expired` owns no spectrum and has one way on, to `Reclaimed`. Illegal transitions are rejected deterministically and the reason names both states.
 
 A **lease** records when it was granted, when it expires, how many times it has been renewed, and its renewal cap. Lease start is the later of the request instant and the requested start; expiry is start plus the requested duration. A reservation is live only while its state is live **and** its lease has not expired at the evaluation instant, so an expired lease immediately stops blocking new allocations. Expiry and reclamation are separate, explicit steps: `expireLeases` marks lapsed reservations `Expired` and returns their spectrum, and `reclaimExpired` moves them to `Reclaimed` with exact accounting. A lapsed lease can be released but never renewed or activated.
 
@@ -103,7 +103,7 @@ Durable state is a versioned binary container: an eight-byte magic, a format ver
 
 Writes are atomic: the new image is written to a sibling temporary file, flushed, and renamed over the target. A temporary file left behind by an interrupted write is ignored on the next read and removed by the next write.
 
-Recovery advances the epoch by exactly one and mints a fresh incarnation. Activation evidence is not durable, so every reservation that was `Active` is conservatively returned to `Reserved`, flagged as needing revalidation, and given a bumped generation so that references minted by the dead incarnation are fenced. Reservations, capabilities, grids, domains, exclusion domains and audit history are restored exactly.
+Recovery advances the epoch by exactly one and mints a fresh incarnation. With durable commits the recovered state is saved before it is used, so no later restart hands out the same epoch again. Activation evidence is not durable, so every reservation that was `Active` is conservatively returned to `Reserved`, flagged as needing revalidation, and given a bumped generation so that references minted by the dead incarnation are fenced. Reservations, capabilities, grids, domains, exclusion domains and audit history are restored exactly.
 
 ## Audit history
 
@@ -130,9 +130,9 @@ The suite is deterministic and runs to natural completion. No test sets a timeou
 - Conversion and regeneration are modelled only as an abstract exact grid-to-grid frequency mapping gated on explicit capability evidence. No physical conversion behaviour is claimed.
 - The reservation table is bounded by `RuntimeConfig::maxReservations`. When a commit needs room while the table is at that bound, the oldest terminal record is pruned; its history stays in the audit trail. A table in which every record still owns spectrum refuses further commits with `refused-limit-exceeded`.
 - The runtime is a single authoritative process. The reference transport proves independent-process client and server behaviour over loopback TCP on one host; it does not implement consensus, replication or any multi-host behaviour.
-- The multiprocess proof was executed and verified on Windows x64 with MSVC 19.44. The POSIX code paths are implemented and built from the same sources but were not exercised in this environment.
-- No GCC or Clang toolchain was available in this environment, so the `-Wall -Wextra -Werror -Wpedantic` configuration is wired into the build but was not executed here. The first-party code avoids compiler-specific constructs and is built warning-clean with `/W4 /WX`.
-- AddressSanitizer could not be run in this environment: this Visual Studio configuration does not have the MSVC address-sanitizer runtime installed, and no GCC or Clang toolchain is present. The equivalent runtime checker that is available is the Debug configuration, which enables the MSVC debug STL's iterator and container bounds checking; the suite is built and run in both Release and Debug. No sanitizer result is claimed.
+- The suite and the multiprocess proof were executed and verified on Windows x64 with MSVC 19.44 and with MinGW-w64 GCC 14.2 and Clang. The POSIX code paths are implemented and compile for Linux from the same sources but were not exercised in this environment.
+- The first-party code avoids compiler-specific constructs and is built warning-clean with `/W4 /WX` and with `-Wall -Wextra -Werror -Wpedantic`.
+- The suite passes under the MSVC AddressSanitizer (`WAVELENGTH_FABRIC_ENABLE_ASAN=ON`) without a report. It is also built and run in Debug, which enables the iterator and container bounds checking of the MSVC debug STL.
 
 ## Build
 

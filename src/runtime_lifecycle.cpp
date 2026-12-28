@@ -10,6 +10,15 @@ namespace {
 
 constexpr std::int64_t kMaxLeaseExtensionNanos = 3650ll * 86'400ll * 1'000'000'000ll;
 
+// Every instant a lifecycle operation records must be readable from durable
+// state again, and an instant before the epoch is not.
+[[nodiscard]] Status checkInstant(Instant now) {
+  if (now.nanos() < 0) {
+    return fail(StatusCode::InvalidArgument, "the operation instant must not be negative");
+  }
+  return okStatus();
+}
+
 [[nodiscard]] bool advanceState(detail::RuntimeState& state, SpectrumReservation& reservation,
                                 ReservationState next, std::string& error) {
   if (!isLegalTransition(reservation.state, next)) {
@@ -39,7 +48,7 @@ struct Lookup {
 };
 
 [[nodiscard]] Lookup lookup(detail::RuntimeState& state, ReservationId id,
-                            ReservationGeneration generation) {
+                            ReservationGeneration generation, Instant now) {
   Lookup result;
   const auto it = state.reservations.find(id);
   if (it == state.reservations.end()) {
@@ -53,7 +62,7 @@ struct Lookup {
                              std::to_string(it->second.generation.raw()) +
                              "; the operation names generation " +
                              std::to_string(generation.raw()));
-    detail::appendAudit(state, AuditKind::ReplayRejected, it->second.updatedAt,
+    detail::appendAudit(state, AuditKind::ReplayRejected, now,
                         AllocationOutcome::RefusedStaleGeneration, id, generation,
                         it->second.anchorDomain, it->second.slots, it->second.frequency,
                         result.status.message);
@@ -62,6 +71,44 @@ struct Lookup {
   result.reservation = &it->second;
   result.status = okStatus();
   return result;
+}
+
+// True when the lease had lapsed at the latest instant this runtime has seen and
+// another live reservation has committed the same spectrum since. A caller whose
+// clock is behind may still name an instant at which the lease was valid.
+[[nodiscard]] bool ownedByAnother(const detail::RuntimeState& state,
+                                  const SpectrumReservation& reservation) {
+  const Instant latest = state.lastActivityAt;
+  if (reservation.lease.validAt(latest)) return false;
+  const auto taken = [&](SpectrumDomainId domain, std::int64_t extraGuard) {
+    const auto live = state.liveByDomain.find(domain);
+    if (live == state.liveByDomain.end()) return false;
+    for (const ReservationId id : live->second) {
+      const auto found = state.reservations.find(id);
+      if (id == reservation.id || found == state.reservations.end()) continue;
+      const SpectrumReservation& other = found->second;
+      if (!detail::isLiveAt(other, latest)) continue;
+      const std::int64_t guard =
+          std::max(reservation.guardBandMhz, other.guardBandMhz) + extraGuard;
+      if (detail::frequencyConflict(reservation.frequency, guard, other.frequency, guard)) {
+        return true;
+      }
+    }
+    return false;
+  };
+  for (const SpectrumDomainId domain : reservation.domains) {
+    if (taken(domain, 0)) return true;
+    const auto exclusions = state.domainExclusions.find(domain);
+    if (exclusions == state.domainExclusions.end()) continue;
+    for (const ExclusionDomainId exclusionId : exclusions->second) {
+      const auto exclusion = state.exclusionDomains.find(exclusionId);
+      if (exclusion == state.exclusionDomains.end()) continue;
+      for (const SpectrumDomainId member : exclusion->second.members) {
+        if (member != domain && taken(member, exclusion->second.guardBandMhz)) return true;
+      }
+    }
+  }
+  return false;
 }
 
 // Marks every reservation whose lease has lapsed as Expired and returns its
@@ -74,9 +121,10 @@ void markLapsed(detail::RuntimeState& state, Instant now, ReclaimReport& report,
     SpectrumReservation& reservation = entry.second;
     if (!isLiveState(reservation.state)) continue;
     if (reservation.lease.validAt(now)) continue;
+    const SpectrumReservation backup = reservation;
     std::string error;
     if (!advanceState(state, reservation, ReservationState::Expired, error)) continue;
-    backups.push_back(reservation);
+    backups.push_back(backup);
     reservation.updatedAt = now;
     reservation.lastOperation.bump();
     detail::removeLiveReservation(state, reservation.id);
@@ -90,8 +138,12 @@ void markLapsed(detail::RuntimeState& state, Instant now, ReclaimReport& report,
   }
 }
 
+// Newest backup first: a reservation that expired and was reclaimed in one sweep
+// has two of them, and the older one is the state before the sweep.
 void rollbackAll(detail::RuntimeState& state, const std::vector<SpectrumReservation>& backups) {
-  for (const SpectrumReservation& backup : backups) rollbackReservation(state, backup);
+  for (auto backup = backups.rbegin(); backup != backups.rend(); ++backup) {
+    rollbackReservation(state, *backup);
+  }
 }
 
 }  // namespace
@@ -108,6 +160,8 @@ Status SpectrumRuntime::renew(ReservationId id, ReservationGeneration generation
   if (extension.nanos() > kMaxLeaseExtensionNanos) {
     return fail(StatusCode::InvalidArgument, "a renewal extension may not exceed 3650 days");
   }
+  const Status instantStatus = checkInstant(now);
+  if (!instantStatus.ok()) return instantStatus;
 
   const Status authorityStatus = checkReservationAuthority(state.authority, authority);
   if (!authorityStatus.ok()) {
@@ -118,7 +172,7 @@ Status SpectrumRuntime::renew(ReservationId id, ReservationGeneration generation
     return authorityStatus;
   }
 
-  Lookup found = lookup(state, id, generation);
+  Lookup found = lookup(state, id, generation, now);
   if (!found.status.ok()) return found.status;
   SpectrumReservation& reservation = *found.reservation;
 
@@ -148,7 +202,9 @@ Status SpectrumRuntime::renew(ReservationId id, ReservationGeneration generation
                       " is not above the renewal count " +
                       std::to_string(reservation.lease.renewalCount));
     }
-    effectiveCap = maxRenewals;
+    // A named cap bounds an uncapped lease or tightens a capped one. It never
+    // lifts the cap the lease was committed with.
+    if (effectiveCap == 0 || maxRenewals < effectiveCap) effectiveCap = maxRenewals;
   }
   if (reservation.lease.maxRenewals != 0 &&
       reservation.lease.renewalCount >= reservation.lease.maxRenewals) {
@@ -164,7 +220,7 @@ Status SpectrumRuntime::renew(ReservationId id, ReservationGeneration generation
 
   const ReservationState original = reservation.state;
   const SpectrumReservation backup = reservation;
-  const RuntimeStats backupStats = state.stats;
+  const detail::OperationMark mark = detail::markOperation(state);
 
   std::string error;
   if (!advanceState(state, reservation, ReservationState::Renewing, error)) {
@@ -182,17 +238,18 @@ Status SpectrumRuntime::renew(ReservationId id, ReservationGeneration generation
   }
 
   state.stats.renewals += 1;
-  state.lastActivityAt = now;
+  detail::noteActivity(state, now);
   detail::appendAudit(state, AuditKind::ReservationRenewed, now, AllocationOutcome::Unknown,
                       reservation.id, reservation.generation, reservation.anchorDomain,
                       reservation.slots, reservation.frequency,
                       "lease extended to " + std::to_string(reservation.lease.expiresAt.nanos()) +
                           "ns; renewal " + std::to_string(reservation.lease.renewalCount));
 
+  const AuditSequence recorded = state.auditSequence;
   const Status persisted = detail::persistAfterMutation(state);
   if (!persisted.ok()) {
-    state.stats = backupStats;
     rollbackReservation(state, backup);
+    detail::withdrawOperation(state, mark, recorded);
     return persisted;
   }
   return okStatus();
@@ -203,6 +260,9 @@ Status SpectrumRuntime::activate(ReservationId id, ReservationGeneration generat
   const std::lock_guard<std::mutex> guard(mutex_);
   detail::RuntimeState& state = *state_;
 
+  const Status instantStatus = checkInstant(now);
+  if (!instantStatus.ok()) return instantStatus;
+
   const Status authorityStatus = checkActivationAuthority(state.authority, authority);
   if (!authorityStatus.ok()) {
     detail::appendAudit(state, AuditKind::ReplayRejected, now,
@@ -212,7 +272,7 @@ Status SpectrumRuntime::activate(ReservationId id, ReservationGeneration generat
     return authorityStatus;
   }
 
-  Lookup found = lookup(state, id, generation);
+  Lookup found = lookup(state, id, generation, now);
   if (!found.status.ok()) return found.status;
   SpectrumReservation& reservation = *found.reservation;
 
@@ -221,7 +281,7 @@ Status SpectrumRuntime::activate(ReservationId id, ReservationGeneration generat
                 "reservation " + typedToken("reservation", id) + " is " +
                     std::string(toToken(reservation.state)) + " and cannot be activated");
   }
-  if (!reservation.lease.validAt(now)) {
+  if (!reservation.lease.validAt(now) || ownedByAnother(state, reservation)) {
     detail::appendAudit(state, AuditKind::ReplayRejected, now,
                         AllocationOutcome::RefusedLeaseExpired, id, generation,
                         reservation.anchorDomain, reservation.slots, reservation.frequency,
@@ -233,7 +293,7 @@ Status SpectrumRuntime::activate(ReservationId id, ReservationGeneration generat
   }
 
   const SpectrumReservation backup = reservation;
-  const RuntimeStats backupStats = state.stats;
+  const detail::OperationMark mark = detail::markOperation(state);
 
   std::string error;
   if (!advanceState(state, reservation, ReservationState::Activating, error) ||
@@ -246,7 +306,7 @@ Status SpectrumRuntime::activate(ReservationId id, ReservationGeneration generat
   reservation.lastOperation.bump();
 
   state.stats.activations += 1;
-  state.lastActivityAt = now;
+  detail::noteActivity(state, now);
   detail::appendAudit(state, AuditKind::ReservationActivated, now, AllocationOutcome::Unknown,
                       reservation.id, reservation.generation, reservation.anchorDomain,
                       reservation.slots, reservation.frequency,
@@ -254,10 +314,11 @@ Status SpectrumRuntime::activate(ReservationId id, ReservationGeneration generat
                           std::to_string(state.fence.epoch.raw()) + " incarnation " +
                           std::to_string(state.fence.incarnation.raw()));
 
+  const AuditSequence recorded = state.auditSequence;
   const Status persisted = detail::persistAfterMutation(state);
   if (!persisted.ok()) {
-    state.stats = backupStats;
     rollbackReservation(state, backup);
+    detail::withdrawOperation(state, mark, recorded);
     return persisted;
   }
   return okStatus();
@@ -268,6 +329,9 @@ Status SpectrumRuntime::deactivate(ReservationId id, ReservationGeneration gener
   const std::lock_guard<std::mutex> guard(mutex_);
   detail::RuntimeState& state = *state_;
 
+  const Status instantStatus = checkInstant(now);
+  if (!instantStatus.ok()) return instantStatus;
+
   const Status authorityStatus = checkActivationAuthority(state.authority, authority);
   if (!authorityStatus.ok()) {
     detail::appendAudit(state, AuditKind::ReplayRejected, now,
@@ -277,7 +341,7 @@ Status SpectrumRuntime::deactivate(ReservationId id, ReservationGeneration gener
     return authorityStatus;
   }
 
-  Lookup found = lookup(state, id, generation);
+  Lookup found = lookup(state, id, generation, now);
   if (!found.status.ok()) return found.status;
   SpectrumReservation& reservation = *found.reservation;
 
@@ -288,7 +352,7 @@ Status SpectrumRuntime::deactivate(ReservationId id, ReservationGeneration gener
   }
 
   const SpectrumReservation backup = reservation;
-  const RuntimeStats backupStats = state.stats;
+  const detail::OperationMark mark = detail::markOperation(state);
 
   std::string error;
   if (!advanceState(state, reservation, ReservationState::Deactivating, error) ||
@@ -300,17 +364,18 @@ Status SpectrumRuntime::deactivate(ReservationId id, ReservationGeneration gener
   reservation.lastOperation.bump();
 
   state.stats.deactivations += 1;
-  state.lastActivityAt = now;
+  detail::noteActivity(state, now);
   detail::appendAudit(state, AuditKind::ReservationDeactivated, now, AllocationOutcome::Unknown,
                       reservation.id, reservation.generation, reservation.anchorDomain,
                       reservation.slots, reservation.frequency,
                       "returned to RESERVED; spectrum remains owned until release, expiry or "
                       "reclamation");
 
+  const AuditSequence recorded = state.auditSequence;
   const Status persisted = detail::persistAfterMutation(state);
   if (!persisted.ok()) {
-    state.stats = backupStats;
     rollbackReservation(state, backup);
+    detail::withdrawOperation(state, mark, recorded);
     return persisted;
   }
   return okStatus();
@@ -321,6 +386,9 @@ Status SpectrumRuntime::release(ReservationId id, ReservationGeneration generati
   const std::lock_guard<std::mutex> guard(mutex_);
   detail::RuntimeState& state = *state_;
 
+  const Status instantStatus = checkInstant(now);
+  if (!instantStatus.ok()) return instantStatus;
+
   const Status authorityStatus = checkReleaseAuthority(state.authority, authority);
   if (!authorityStatus.ok()) {
     detail::appendAudit(state, AuditKind::ReplayRejected, now,
@@ -330,7 +398,7 @@ Status SpectrumRuntime::release(ReservationId id, ReservationGeneration generati
     return authorityStatus;
   }
 
-  Lookup found = lookup(state, id, generation);
+  Lookup found = lookup(state, id, generation, now);
   if (!found.status.ok()) return found.status;
   SpectrumReservation& reservation = *found.reservation;
 
@@ -342,7 +410,7 @@ Status SpectrumRuntime::release(ReservationId id, ReservationGeneration generati
   }
 
   const SpectrumReservation backup = reservation;
-  const RuntimeStats backupStats = state.stats;
+  const detail::OperationMark mark = detail::markOperation(state);
 
   std::string error;
   if (!advanceState(state, reservation, ReservationState::Releasing, error) ||
@@ -355,17 +423,18 @@ Status SpectrumRuntime::release(ReservationId id, ReservationGeneration generati
   detail::removeLiveReservation(state, reservation.id);
 
   state.stats.releases += 1;
-  state.lastActivityAt = now;
+  detail::noteActivity(state, now);
   detail::appendAudit(state, AuditKind::ReservationReleased, now, AllocationOutcome::Unknown,
                       reservation.id, reservation.generation, reservation.anchorDomain,
                       reservation.slots, reservation.frequency,
                       "released " + std::to_string(reservation.slots.count) + " slot(s) at " +
                           std::to_string(reservation.slots.first));
 
+  const AuditSequence recorded = state.auditSequence;
   const Status persisted = detail::persistAfterMutation(state);
   if (!persisted.ok()) {
-    state.stats = backupStats;
     rollbackReservation(state, backup);
+    detail::withdrawOperation(state, mark, recorded);
     return persisted;
   }
   return okStatus();
@@ -378,16 +447,21 @@ ReclaimReport SpectrumRuntime::expireLeases(Instant now) {
   ReclaimReport report;
   report.evaluatedAt = now;
   report.fence = state.fence;
+  report.status = checkInstant(now);
+  if (!report.status.ok()) return report;
   report.scanned = state.reservations.size();
 
+  const detail::OperationMark mark = detail::markOperation(state);
   std::vector<SpectrumReservation> backups;
   markLapsed(state, now, report, backups);
   state.stats.expirationSweeps += 1;
-  state.lastActivityAt = now;
+  detail::noteActivity(state, now);
 
+  const AuditSequence recorded = state.auditSequence;
   const Status persisted = detail::persistAfterMutation(state);
   if (!persisted.ok()) {
     rollbackAll(state, backups);
+    detail::withdrawOperation(state, mark, recorded);
     ReclaimReport failed;
     failed.status = persisted;
     failed.evaluatedAt = now;
@@ -406,8 +480,11 @@ ReclaimReport SpectrumRuntime::reclaimExpired(Instant now) {
   ReclaimReport report;
   report.evaluatedAt = now;
   report.fence = state.fence;
+  report.status = checkInstant(now);
+  if (!report.status.ok()) return report;
   report.scanned = state.reservations.size();
 
+  const detail::OperationMark mark = detail::markOperation(state);
   std::vector<SpectrumReservation> backups;
   markLapsed(state, now, report, backups);
 
@@ -434,11 +511,13 @@ ReclaimReport SpectrumRuntime::reclaimExpired(Instant now) {
   }
 
   state.stats.expirationSweeps += 1;
-  state.lastActivityAt = now;
+  detail::noteActivity(state, now);
 
+  const AuditSequence recorded = state.auditSequence;
   const Status persisted = detail::persistAfterMutation(state);
   if (!persisted.ok()) {
     rollbackAll(state, backups);
+    detail::withdrawOperation(state, mark, recorded);
     ReclaimReport failed;
     failed.status = persisted;
     failed.evaluatedAt = now;

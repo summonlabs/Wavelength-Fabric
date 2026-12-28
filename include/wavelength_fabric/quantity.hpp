@@ -108,20 +108,26 @@ struct SlotRange {
   // not overflow; the constructor path in grid.hpp enforces that bound.
   [[nodiscard]] constexpr std::uint32_t end() const noexcept { return first + count; }
 
+  // Exclusive end index that never wraps. A range up to the last slot index
+  // ends one past the largest 32-bit value.
+  [[nodiscard]] constexpr std::uint64_t wideEnd() const noexcept {
+    return std::uint64_t{first} + count;
+  }
+
   [[nodiscard]] constexpr bool overlaps(const SlotRange& other) const noexcept {
     if (empty() || other.empty()) return false;
-    return first < other.end() && other.first < end();
+    return first < other.wideEnd() && other.first < wideEnd();
   }
 
   [[nodiscard]] constexpr bool touches(const SlotRange& other) const noexcept {
     if (empty() || other.empty()) return false;
-    return first <= other.end() && other.first <= end();
+    return first <= other.wideEnd() && other.first <= wideEnd();
   }
 
   [[nodiscard]] constexpr bool contains(const SlotRange& other) const noexcept {
     if (other.empty()) return true;
     if (empty()) return false;
-    return first <= other.first && other.end() <= end();
+    return first <= other.first && other.wideEnd() <= wideEnd();
   }
 
   friend constexpr bool operator==(const SlotRange&, const SlotRange&) noexcept = default;

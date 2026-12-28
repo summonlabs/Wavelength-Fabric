@@ -8,7 +8,6 @@
 #include <iostream>
 #include <string>
 
-#include <wavelength_fabric/process.hpp>
 #include <wavelength_fabric/protocol.hpp>
 #include <wavelength_fabric/runtime.hpp>
 #include <wavelength_fabric/text.hpp>
@@ -74,7 +73,8 @@ struct Options {
       return false;
     }
   }
-  return true;
+  // Durable commits need a file: without one they would silently be off.
+  return !options.durable || !options.statePath.empty();
 }
 
 }  // namespace
@@ -89,23 +89,14 @@ int main(int argc, char** argv) {
 
   wavelength_fabric::RuntimeConfig config;
   config.statePath = options.statePath;
-  config.durableCommits = options.durable && !options.statePath.empty();
+  config.durableCommits = options.durable;
   config.fsyncState = options.fsync;
 
   wavelength_fabric::SpectrumRuntime runtime(config);
 
-  if (!options.statePath.empty() && wavelength_fabric::pathExists(options.statePath)) {
-    const wavelength_fabric::RecoveryReport report = runtime.recover();
-    if (!report.recovered) {
-      std::cout << "RECOVER-FAILED " << wavelength_fabric::toToken(report.status.code) << " "
-                << report.status.message << "\n";
-      std::cout.flush();
-      return 3;
-    }
-    std::cout << "RECOVERED reservations=" << report.reservationsRestored
-              << " demoted=" << report.demotedFromActive << "\n";
-  }
-
+  // The port comes first: recovery saves the new epoch, and a second daemon that
+  // cannot have the port must not touch the state of the one that serves.
+  // Nothing is accepted before serve().
   wavelength_fabric::ServerConfig serverConfig;
   serverConfig.address = options.address;
   serverConfig.port = options.port;
@@ -119,6 +110,23 @@ int main(int argc, char** argv) {
               << started.message << "\n";
     std::cout.flush();
     return 4;
+  }
+
+  if (!options.statePath.empty()) {
+    // The runtime itself says whether there is state: it reads the path the way
+    // its saves write it. pathExists() takes UTF-8, so a name with other
+    // characters of the system code page was never found again, and the next
+    // save replaced it.
+    const wavelength_fabric::RecoveryReport report = runtime.recover();
+    if (report.recovered) {
+      std::cout << "RECOVERED reservations=" << report.reservationsRestored
+                << " demoted=" << report.demotedFromActive << "\n";
+    } else if (report.status.code != wavelength_fabric::StatusCode::NotFound) {
+      std::cout << "RECOVER-FAILED " << wavelength_fabric::toToken(report.status.code) << " "
+                << report.status.message << "\n";
+      std::cout.flush();
+      return 3;
+    }
   }
 
   const wavelength_fabric::ControllerFence fence = runtime.fence();

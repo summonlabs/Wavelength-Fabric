@@ -58,13 +58,6 @@ constexpr std::uint32_t kSmallWindow = 24;
 
 [[nodiscard]] std::string stateOf(ReservationState state) { return std::string(toToken(state)); }
 
-[[nodiscard]] bool mentions(const std::vector<std::string>& reasons, std::string_view needle) {
-  for (const std::string& reason : reasons) {
-    if (reason.find(needle) != std::string::npos) return true;
-  }
-  return false;
-}
-
 [[nodiscard]] std::int64_t fixedLow(std::uint32_t slot) {
   return kAnchorMhz + kFixedSlotMhz * static_cast<std::int64_t>(slot);
 }

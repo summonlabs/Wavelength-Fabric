@@ -42,7 +42,13 @@ class Harness {
 
   void noteCheck() { ++checks_; }
 
-  [[nodiscard]] int run() {
+  /// With `--case NAME` exactly that case; a name without a case is a failure.
+  [[nodiscard]] int run(int argc = 0, char** argv = nullptr) {
+    if (argc == 3 && std::string(argv[1]) == "--case") {
+      const std::string name = argv[2];
+      std::erase_if(registrations_, [&name](const Registration& entry) { return entry.name != name; });
+      if (registrations_.empty()) return 2;
+    }
     std::cout << "running " << registrations_.size() << " case(s)\n";
     for (const Registration& registration : registrations_) {
       current_ = registration.name;
@@ -114,7 +120,7 @@ struct Registrar {
   } while (false)
 
 #define WF_TEST_MAIN() \
-  int main() { return ::wf_test::Harness::instance().run(); }
+  int main(int argc, char** argv) { return ::wf_test::Harness::instance().run(argc, argv); }
 
 namespace wf_test {
 

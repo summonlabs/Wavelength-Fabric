@@ -119,11 +119,11 @@ constexpr int kKilledExitCode = 1;
     return true;
   }
   if (text.size() >= kMaxWideChars) return false;
-  const int size = ::MultiByteToWideChar(CP_UTF8, 0, text.data(),
+  const int size = ::MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, text.data(),
                                          static_cast<int>(text.size()), nullptr, 0);
   if (size <= 0) return false;
   out.resize(static_cast<std::size_t>(size));
-  const int written = ::MultiByteToWideChar(CP_UTF8, 0, text.data(),
+  const int written = ::MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, text.data(),
                                             static_cast<int>(text.size()), out.data(), size);
   return written == size;
 }
@@ -246,6 +246,16 @@ void readPipeInto(int descriptor, CaptureBuffer& buffer) noexcept {
   message += osErrorText(lastOsError());
   return fail(StatusCode::IoError, std::move(message));
 }
+
+#ifndef _WIN32
+// Held from pipe() until the parent has closed the write ends: a child forked
+// by another thread in between would inherit them, and the readers would not
+// see the end of the stream before that other child exits.
+std::mutex& startMutex() noexcept {
+  static std::mutex mutex;
+  return mutex;
+}
+#endif
 
 }  // namespace
 
@@ -425,17 +435,51 @@ Status ChildProcess::start(const std::string& executable, const std::vector<std:
   const wchar_t* applicationName =
       resolvedExecutable.empty() ? wideExecutable.c_str() : resolvedExecutable.c_str();
 
-  STARTUPINFOW startup{};
-  startup.cb = static_cast<DWORD>(sizeof(startup));
-  startup.dwFlags = STARTF_USESTDHANDLES;
-  startup.hStdInput = ::GetStdHandle(STD_INPUT_HANDLE);
-  startup.hStdOutput = outWrite;
-  startup.hStdError = errWrite;
+  STARTUPINFOEXW startup{};
+  startup.StartupInfo.cb = static_cast<DWORD>(sizeof(startup));
+  startup.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
+  startup.StartupInfo.hStdInput = ::GetStdHandle(STD_INPUT_HANDLE);
+  startup.StartupInfo.hStdOutput = outWrite;
+  startup.StartupInfo.hStdError = errWrite;
+
+  // The child inherits exactly these handles. Without the list it inherits
+  // every inheritable handle of this process, among them the write ends of a
+  // child another thread is starting: that child's readers would not see the
+  // end of its output before this child exits.
+  HANDLE inherited[3] = {outWrite, errWrite, nullptr};
+  std::size_t inheritedCount = 2;
+  DWORD inputFlags = 0;
+  const HANDLE input = startup.StartupInfo.hStdInput;
+  if (input != nullptr && input != INVALID_HANDLE_VALUE &&
+      ::GetHandleInformation(input, &inputFlags) != FALSE &&
+      (inputFlags & HANDLE_FLAG_INHERIT) != 0) {
+    inherited[inheritedCount++] = input;
+  }
+  SIZE_T listBytes = 0;
+  (void)::InitializeProcThreadAttributeList(nullptr, 1, 0, &listBytes);
+  std::vector<std::uint8_t> listStorage(static_cast<std::size_t>(listBytes));
+  startup.lpAttributeList = reinterpret_cast<LPPROC_THREAD_ATTRIBUTE_LIST>(listStorage.data());
+  if (::InitializeProcThreadAttributeList(startup.lpAttributeList, 1, 0, &listBytes) == FALSE) {
+    const Status status = processFailure("InitializeProcThreadAttributeList");
+    abandonPipes();
+    return status;
+  }
+  if (::UpdateProcThreadAttribute(startup.lpAttributeList, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
+                                  inherited, inheritedCount * sizeof(HANDLE), nullptr,
+                                  nullptr) == FALSE) {
+    const Status status = processFailure("UpdateProcThreadAttribute");
+    ::DeleteProcThreadAttributeList(startup.lpAttributeList);
+    abandonPipes();
+    return status;
+  }
 
   PROCESS_INFORMATION info{};
   const BOOL created = ::CreateProcessW(applicationName, wideCommandLine.data(), nullptr,
-                                        nullptr, TRUE, CREATE_NO_WINDOW, nullptr, nullptr,
-                                        &startup, &info);
+                                        nullptr, TRUE,
+                                        CREATE_NO_WINDOW | EXTENDED_STARTUPINFO_PRESENT, nullptr,
+                                        nullptr, &startup.StartupInfo, &info);
+  const DWORD createError = ::GetLastError();
+  ::DeleteProcThreadAttributeList(startup.lpAttributeList);
   // The parent must drop the write ends now, or the readers never see the end
   // of the stream once the child exits.
   if (outWrite != nullptr) {
@@ -447,6 +491,7 @@ Status ChildProcess::start(const std::string& executable, const std::vector<std:
     errWrite = nullptr;
   }
   if (created == FALSE) {
+    ::SetLastError(createError);
     const Status status = processFailure("CreateProcessW");
     abandonPipes();
     return status;
@@ -480,6 +525,7 @@ Status ChildProcess::start(const std::string& executable, const std::vector<std:
 #else
   int outPipe[2] = {-1, -1};
   int errPipe[2] = {-1, -1};
+  std::unique_lock<std::mutex> starting(startMutex());
   if (::pipe(outPipe) != 0) return processFailure("pipe");
   if (::pipe(errPipe) != 0) {
     const Status status = processFailure("pipe");
@@ -524,6 +570,7 @@ Status ChildProcess::start(const std::string& executable, const std::vector<std:
   }
   (void)::close(outPipe[1]);
   (void)::close(errPipe[1]);
+  starting.unlock();
   impl->stdoutRead = outPipe[0];
   impl->stderrRead = errPipe[0];
 
@@ -566,12 +613,16 @@ Status ChildProcess::start(const std::string& executable, const std::vector<std:
 bool ChildProcess::running() {
   if (!started_ || waited_ || impl_ == nullptr) return false;
 #ifdef _WIN32
-  DWORD code = 0;
-  if (::GetExitCodeProcess(impl_->process, &code) == FALSE) return false;
-  return code == STILL_ACTIVE;
+  // Asked of the process itself: a child may exit with the code STILL_ACTIVE.
+  return ::WaitForSingleObject(impl_->process, 0) == WAIT_TIMEOUT;
 #else
-  if (::kill(static_cast<pid_t>(pid_), 0) == 0) return true;
-  return errno == EPERM;
+  // WNOWAIT leaves the child for wait(). A signal 0 would still find a child
+  // that has exited and was not waited for yet.
+  siginfo_t info{};
+  if (::waitid(P_PID, static_cast<id_t>(pid_), &info, WEXITED | WNOHANG | WNOWAIT) != 0) {
+    return false;
+  }
+  return info.si_pid == 0;
 #endif
 }
 
@@ -582,13 +633,9 @@ Status ChildProcess::kill() {
   if (waited_ || impl_ == nullptr) return okStatus();
 #ifdef _WIN32
   if (impl_->process == nullptr) return okStatus();
-  DWORD code = 0;
-  if (::GetExitCodeProcess(impl_->process, &code) == FALSE) {
-    return processFailure("GetExitCodeProcess");
-  }
   // A child that already ended is not an error: kill is idempotent, and
   // terminating an exited process would only report access denied.
-  if (code != STILL_ACTIVE) return okStatus();
+  if (::WaitForSingleObject(impl_->process, 0) == WAIT_OBJECT_0) return okStatus();
   if (::TerminateProcess(impl_->process, static_cast<UINT>(kKilledExitCode)) == FALSE) {
     return processFailure("TerminateProcess");
   }

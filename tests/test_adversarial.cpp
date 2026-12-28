@@ -986,7 +986,7 @@ WF_TEST(the_reservation_limit_is_enforced_at_the_configured_bound) {
   }
   WF_CHECK(sawReleased);
   WF_CHECK(sawCommitted);
-  WF_CHECK_EQ(world.runtime().stats().releases, 1);
+  WF_CHECK_EQ(world.runtime().stats().releases, std::uint64_t{1});
   WF_CHECK_EQ(world.runtime().stats().allocationsCommitted, std::uint64_t(3));
 }
 

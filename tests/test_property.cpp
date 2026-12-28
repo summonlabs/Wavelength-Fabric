@@ -158,13 +158,6 @@ bool spansDomain(const ModelReservation& reservation, SpectrumDomainId domain) {
          reservation.domains.end();
 }
 
-bool sharesDomain(const ModelReservation& left, const ModelReservation& right) {
-  for (const SpectrumDomainId domain : left.domains) {
-    if (spansDomain(right, domain)) return true;
-  }
-  return false;
-}
-
 // Independent occupancy recomputation: a slot is taken when a reservation that
 // is still live at the instant covers it on a domain the candidate also spans.
 bool slotFree(const Model& model, const std::vector<SpectrumDomainId>& requestDomains,

@@ -2,6 +2,10 @@
 #include <atomic>
 #include <chrono>
 #include <cstring>
+#include <functional>
+#include <optional>
+#include <string>
+#include <vector>
 #include <utility>
 
 #ifdef _WIN32
@@ -151,6 +155,12 @@ Status SpectrumRuntime::advanceAuthority(const AuthorityState& next) {
       next.releaseGeneration < state.authority.releaseGeneration) {
     return fail(StatusCode::StaleGeneration, "authority generations never move backwards");
   }
+  if (next.eligibilityGeneration.raw() > kMaxFenceValue ||
+      next.reservationGeneration.raw() > kMaxFenceValue ||
+      next.activationGeneration.raw() > kMaxFenceValue ||
+      next.releaseGeneration.raw() > kMaxFenceValue) {
+    return fail(StatusCode::InvalidArgument, "an authority generation is above its maximum");
+  }
   const bool moved = next.eligibilityGeneration != state.authority.eligibilityGeneration ||
                      next.reservationGeneration != state.authority.reservationGeneration ||
                      next.activationGeneration != state.authority.activationGeneration ||
@@ -159,6 +169,8 @@ Status SpectrumRuntime::advanceAuthority(const AuthorityState& next) {
     return fail(StatusCode::Duplicate, "authority state is unchanged");
   }
 
+  const AuthorityState previous = state.authority;
+  const detail::OperationMark mark = detail::markOperation(state);
   state.authority = next;
   detail::appendAudit(state, AuditKind::AuthorityAdvanced, systemNow(), AllocationOutcome::Unknown,
                       ReservationId{}, ReservationGeneration{}, SpectrumDomainId{}, SlotRange{},
@@ -167,6 +179,16 @@ Status SpectrumRuntime::advanceAuthority(const AuthorityState& next) {
                           " reservation=" + std::to_string(next.reservationGeneration.raw()) +
                           " activation=" + std::to_string(next.activationGeneration.raw()) +
                           " release=" + std::to_string(next.releaseGeneration.raw()));
+
+  // An advance fences older tokens, so it must outlive this process like a
+  // commit does: a restart would otherwise recognise the older generation again.
+  const AuditSequence recorded = state.auditSequence;
+  const Status persisted = detail::persistAfterMutation(state);
+  if (!persisted.ok()) {
+    state.authority = previous;
+    detail::withdrawOperation(state, mark, recorded);
+    return persisted;
+  }
   return okStatus();
 }
 
@@ -199,11 +221,44 @@ Status SpectrumRuntime::registerGrid(const ChannelGrid& grid) {
                                                std::to_string(state.config.maxGrids));
   }
 
+  const detail::OperationMark mark = detail::markOperation(state);
+  const std::optional<ChannelGrid> previous =
+      existing != state.grids.end() ? std::optional<ChannelGrid>(existing->second) : std::nullopt;
+
+  // A capability window is counted in the slots of the geometry it was published
+  // on. On another geometry the same slots are other frequencies, for which no
+  // evidence exists: the domain is UNKNOWN until its capability is published again.
+  std::vector<SpectrumCapability> withdrawn;
+  if (previous.has_value() &&
+      (previous->kind != grid.kind || previous->anchorMhz != grid.anchorMhz ||
+       previous->slotWidthMhz != grid.slotWidthMhz || previous->slotCount != grid.slotCount ||
+       previous->minSlotsPerChannel != grid.minSlotsPerChannel ||
+       previous->maxSlotsPerChannel != grid.maxSlotsPerChannel)) {
+    for (auto& entry : state.capabilities) {
+      SpectrumCapability& capability = entry.second;
+      if (capability.grid != grid.id || capability.support != SpectrumSupport::Supported) continue;
+      withdrawn.push_back(capability);
+      capability.support = SpectrumSupport::Unknown;
+      capability.firstAllocatableSlot = 0;
+      capability.allocatableSlots = 0;
+      capability.conversionSupported = false;
+    }
+  }
+
   state.grids[grid.id] = grid;
   detail::appendAudit(state, AuditKind::GridRegistered, systemNow(), AllocationOutcome::Unknown,
                       ReservationId{}, ReservationGeneration{}, SpectrumDomainId{}, SlotRange{},
                       FrequencyRange{}, describeGrid(grid));
-  return okStatus();
+  return detail::persistRegistration(state, mark, [&] {
+    if (previous.has_value()) {
+      state.grids[grid.id] = *previous;
+    } else {
+      state.grids.erase(grid.id);
+    }
+    for (const SpectrumCapability& capability : withdrawn) {
+      state.capabilities[capability.domain] = capability;
+    }
+  });
 }
 
 Status SpectrumRuntime::registerSpan(const Span& span) {
@@ -226,12 +281,21 @@ Status SpectrumRuntime::registerSpan(const Span& span) {
                       std::to_string(existing->second.generation.raw()));
     }
   }
+  const detail::OperationMark mark = detail::markOperation(state);
+  const std::optional<Span> previous =
+      existing != state.spans.end() ? std::optional<Span>(existing->second) : std::nullopt;
   state.spans[span.id] = span;
   detail::appendAudit(state, AuditKind::SpanRegistered, systemNow(), AllocationOutcome::Unknown,
                       ReservationId{}, ReservationGeneration{}, SpectrumDomainId{}, SlotRange{},
                       FrequencyRange{}, "span " + typedToken("span", span.id) + " generation " +
                                             std::to_string(span.generation.raw()));
-  return okStatus();
+  return detail::persistRegistration(state, mark, [&] {
+    if (previous.has_value()) {
+      state.spans[span.id] = *previous;
+    } else {
+      state.spans.erase(span.id);
+    }
+  });
 }
 
 Status SpectrumRuntime::registerPort(const OpticalPort& port) {
@@ -254,12 +318,21 @@ Status SpectrumRuntime::registerPort(const OpticalPort& port) {
                       std::to_string(existing->second.generation.raw()));
     }
   }
+  const detail::OperationMark mark = detail::markOperation(state);
+  const std::optional<OpticalPort> previous =
+      existing != state.ports.end() ? std::optional<OpticalPort>(existing->second) : std::nullopt;
   state.ports[port.id] = port;
   detail::appendAudit(state, AuditKind::PortRegistered, systemNow(), AllocationOutcome::Unknown,
                       ReservationId{}, ReservationGeneration{}, SpectrumDomainId{}, SlotRange{},
                       FrequencyRange{}, "port " + typedToken("port", port.id) + " generation " +
                                             std::to_string(port.generation.raw()));
-  return okStatus();
+  return detail::persistRegistration(state, mark, [&] {
+    if (previous.has_value()) {
+      state.ports[port.id] = *previous;
+    } else {
+      state.ports.erase(port.id);
+    }
+  });
 }
 
 Status SpectrumRuntime::registerDomain(const SpectrumDomain& domain) {
@@ -305,6 +378,9 @@ Status SpectrumRuntime::registerDomain(const SpectrumDomain& domain) {
                                                std::to_string(state.config.maxDomains));
   }
 
+  const detail::OperationMark mark = detail::markOperation(state);
+  const std::optional<SpectrumDomain> previous =
+      existing != state.domains.end() ? std::optional<SpectrumDomain>(existing->second) : std::nullopt;
   state.domains[domain.id] = domain;
   detail::appendAudit(state, AuditKind::DomainRegistered, systemNow(), AllocationOutcome::Unknown,
                       ReservationId{}, ReservationGeneration{}, domain.id, SlotRange{},
@@ -312,8 +388,38 @@ Status SpectrumRuntime::registerDomain(const SpectrumDomain& domain) {
                       "domain class=" + std::string(toToken(domain.klass)) + " grid=" +
                           typedToken("grid", domain.grid) + " generation " +
                           std::to_string(domain.generation.raw()));
-  return okStatus();
+  return detail::persistRegistration(state, mark, [&] {
+    if (previous.has_value()) {
+      state.domains[domain.id] = *previous;
+    } else {
+      state.domains.erase(domain.id);
+    }
+  });
 }
+
+namespace {
+
+void linkExclusion(detail::RuntimeState& state, const ExclusionDomain& exclusion) {
+  for (const SpectrumDomainId member : exclusion.members) {
+    auto& ids = state.domainExclusions[member];
+    if (std::find(ids.begin(), ids.end(), exclusion.id) == ids.end()) {
+      ids.push_back(exclusion.id);
+      std::sort(ids.begin(), ids.end());
+    }
+  }
+}
+
+void unlinkExclusion(detail::RuntimeState& state, const ExclusionDomain& exclusion) {
+  for (const SpectrumDomainId member : exclusion.members) {
+    const auto list = state.domainExclusions.find(member);
+    if (list == state.domainExclusions.end()) continue;
+    auto& ids = list->second;
+    ids.erase(std::remove(ids.begin(), ids.end(), exclusion.id), ids.end());
+    if (ids.empty()) state.domainExclusions.erase(list);
+  }
+}
+
+}  // namespace
 
 Status SpectrumRuntime::registerExclusionDomain(const ExclusionDomain& exclusion) {
   const std::lock_guard<std::mutex> guard(mutex_);
@@ -347,35 +453,28 @@ Status SpectrumRuntime::registerExclusionDomain(const ExclusionDomain& exclusion
     return fail(StatusCode::LimitExceeded, "exclusion domain registry is at its configured bound");
   }
 
-  // Replacing an exclusion domain requires removing the previous membership.
-  if (existing != state.exclusionDomains.end()) {
-    for (const SpectrumDomainId member : existing->second.members) {
-      auto list = state.domainExclusions.find(member);
-      if (list == state.domainExclusions.end()) continue;
-      auto& ids = list->second;
-      ids.erase(std::remove(ids.begin(), ids.end(), exclusion.id), ids.end());
-      if (ids.empty()) state.domainExclusions.erase(list);
-    }
-  }
-
+  // The bound is checked before anything changes: a refused replacement leaves
+  // the previous membership enforced.
   for (const SpectrumDomainId member : exclusion.members) {
-    auto& list = state.domainExclusions[member];
-    if (list.size() >= detail::kMaxExclusionDomainsPerMember &&
-        std::find(list.begin(), list.end(), exclusion.id) == list.end()) {
+    const auto list = state.domainExclusions.find(member);
+    if (list == state.domainExclusions.end()) continue;
+    const std::vector<ExclusionDomainId>& ids = list->second;
+    if (ids.size() >= detail::kMaxExclusionDomainsPerMember &&
+        std::find(ids.begin(), ids.end(), exclusion.id) == ids.end()) {
       return fail(StatusCode::LimitExceeded,
                   "domain " + typedToken("domain", member) + " already belongs to " +
-                      std::to_string(list.size()) + " exclusion domains");
+                      std::to_string(ids.size()) + " exclusion domains");
     }
   }
 
+  const detail::OperationMark mark = detail::markOperation(state);
+  const std::optional<ExclusionDomain> previous =
+      existing != state.exclusionDomains.end() ? std::optional<ExclusionDomain>(existing->second)
+                                               : std::nullopt;
+  // Replacing an exclusion domain requires removing the previous membership.
+  if (previous.has_value()) unlinkExclusion(state, *previous);
   state.exclusionDomains[exclusion.id] = exclusion;
-  for (const SpectrumDomainId member : exclusion.members) {
-    auto& list = state.domainExclusions[member];
-    if (std::find(list.begin(), list.end(), exclusion.id) == list.end()) {
-      list.push_back(exclusion.id);
-      std::sort(list.begin(), list.end());
-    }
-  }
+  linkExclusion(state, exclusion);
 
   detail::appendAudit(state, AuditKind::ExclusionDomainRegistered, systemNow(),
                       AllocationOutcome::Unknown, ReservationId{}, ReservationGeneration{},
@@ -383,7 +482,15 @@ Status SpectrumRuntime::registerExclusionDomain(const ExclusionDomain& exclusion
                       "exclusion " + typedToken("exclusion", exclusion.id) + " members=" +
                           std::to_string(exclusion.members.size()) + " guard=" +
                           std::to_string(exclusion.guardBandMhz) + "MHz");
-  return okStatus();
+  return detail::persistRegistration(state, mark, [&] {
+    unlinkExclusion(state, exclusion);
+    if (previous.has_value()) {
+      state.exclusionDomains[exclusion.id] = *previous;
+      linkExclusion(state, *previous);
+    } else {
+      state.exclusionDomains.erase(exclusion.id);
+    }
+  });
 }
 
 // ---------------------------------------------------------------------------
@@ -409,6 +516,11 @@ Status SpectrumRuntime::reset() {
   state.nextReservationId = ReservationId(1);
   state.lastActivityAt = Instant{};
   state.stats = RuntimeStats{};
+  // Reservation identities and generations start over, so everything minted
+  // before the reset is fenced: an old token would otherwise act on a new
+  // reservation that carries the same identity.
+  state.fence.incarnation = ControllerIncarnation(detail::nextIncarnation());
+  state.authority.fence = state.fence;
 
   detail::appendAudit(state, AuditKind::StateReset, systemNow(), AllocationOutcome::Unknown,
                       ReservationId{}, ReservationGeneration{}, SpectrumDomainId{}, SlotRange{},
@@ -428,6 +540,14 @@ void appendAudit(RuntimeState& state, AuditKind kind, Instant at, AllocationOutc
   AuditRecord record;
   state.auditSequence.bump();
   record.sequence = state.auditSequence;
+  // Only what can be read back is recorded: one record that the loader refuses
+  // would make every later image unreadable.
+  if (at.nanos() < 0) at = Instant{};
+  if (frequency.lowMhz < 0 || frequency.highMhz < frequency.lowMhz ||
+      frequency.highMhz > kMaxFrequencyMhz) {
+    frequency = FrequencyRange{};
+  }
+  if (detail.size() > kMaxAuditDetailBytes) detail.resize(kMaxAuditDetailBytes);
   record.at = at;
   record.kind = kind;
   record.fence = state.fence;
@@ -443,6 +563,40 @@ void appendAudit(RuntimeState& state, AuditKind kind, Instant at, AllocationOutc
     state.audit.pop_front();
   }
   state.audit.push_back(std::move(record));
+}
+
+void noteActivity(RuntimeState& state, Instant at) noexcept {
+  if (at > state.lastActivityAt) state.lastActivityAt = at;
+}
+
+OperationMark markOperation(const RuntimeState& state) {
+  OperationMark mark;
+  mark.audit = state.auditSequence;
+  mark.lastActivityAt = state.lastActivityAt;
+  mark.stats = state.stats;
+  return mark;
+}
+
+void withdrawOperation(RuntimeState& state, const OperationMark& mark, AuditSequence recorded) {
+  std::erase_if(state.audit, [&mark, recorded](const AuditRecord& record) {
+    return record.sequence > mark.audit && record.sequence <= recorded;
+  });
+  const std::uint64_t failures = state.stats.persistenceFailures;
+  state.stats = mark.stats;
+  state.stats.persistenceFailures = failures;
+  state.lastActivityAt = mark.lastActivityAt;
+}
+
+Status persistRegistration(RuntimeState& state, const OperationMark& mark,
+                           const std::function<void()>& restore) {
+  if (state.stats.persistenceWrites == 0) return okStatus();
+  const AuditSequence recorded = state.auditSequence;
+  const Status persisted = persistAfterMutation(state);
+  if (!persisted.ok()) {
+    restore();
+    withdrawOperation(state, mark, recorded);
+  }
+  return persisted;
 }
 
 void addLiveReservation(RuntimeState& state, const SpectrumReservation& reservation) {
@@ -524,7 +678,10 @@ bool reservationsConflict(const SpectrumReservation& a, const SpectrumReservatio
     }
   }
   if (!shared) return false;
-  return frequencyConflict(a.frequency, a.guardBandMhz, b.frequency, b.guardBandMhz);
+  // The larger of the two guard bands separates the pair, whichever of the two
+  // sits below the other.
+  const std::int64_t guard = a.guardBandMhz > b.guardBandMhz ? a.guardBandMhz : b.guardBandMhz;
+  return frequencyConflict(a.frequency, guard, b.frequency, guard);
 }
 
 void Evaluation::refuse(AllocationOutcome value, std::string reason) {
@@ -535,6 +692,8 @@ void Evaluation::refuse(AllocationOutcome value, std::string reason) {
 void Evaluation::noteConflict(ReservationId id) {
   if (!id.valid()) return;
   if (std::find(conflicts.begin(), conflicts.end(), id) != conflicts.end()) return;
+  // A decision that names more than its encoding holds could not be answered.
+  if (conflicts.size() >= 4096) return;
   conflicts.push_back(id);
   std::sort(conflicts.begin(), conflicts.end());
 }
@@ -543,27 +702,38 @@ void Evaluation::noteConflicts(const std::vector<ReservationId>& ids) {
   for (const ReservationId id : ids) noteConflict(id);
 }
 
-// Keeps room for one more commit by discarding the oldest terminal records.
-// Pruning is only reachable at or above the configured bound, and it never
-// discards a record that still owns spectrum: the audit trail retains the
-// history of everything that is pruned.
-void pruneTerminalReservations(RuntimeState& state) {
-  std::size_t guard = 0;
-  while (state.reservations.size() >= state.config.maxReservations && guard < 1000000) {
-    ++guard;
-    bool pruned = false;
-    for (auto it = state.reservations.begin(); it != state.reservations.end(); ++it) {
-      if (!isTerminalState(it->second.state)) continue;
-      const ReservationId id = it->first;
-      const auto request = state.requestIndex.find(it->second.requestId);
-      if (request != state.requestIndex.end() && request->second == id) {
-        state.requestIndex.erase(request);
-      }
-      state.reservations.erase(it);
-      pruned = true;
-      break;
+// Keeps room for one more commit by discarding the oldest terminal record, and
+// the oldest expired one when no terminal record is left: neither owns spectrum.
+// Pruning is only reachable at or above the configured bound, and the audit trail
+// retains the history of everything that is pruned. The discarded records are
+// handed back so that a commit that is rolled back can restore them.
+void pruneTerminalReservations(RuntimeState& state, std::vector<PrunedReservation>& pruned) {
+  while (state.reservations.size() >= state.config.maxReservations) {
+    auto victim = std::find_if(state.reservations.begin(), state.reservations.end(),
+                               [](const auto& entry) { return isTerminalState(entry.second.state); });
+    if (victim == state.reservations.end()) {
+      victim = std::find_if(state.reservations.begin(), state.reservations.end(),
+                            [](const auto& entry) {
+                              return entry.second.state == ReservationState::Expired;
+                            });
     }
-    if (!pruned) return;
+    if (victim == state.reservations.end()) return;
+    PrunedReservation record;
+    const auto request = state.requestIndex.find(victim->second.requestId);
+    if (request != state.requestIndex.end() && request->second == victim->first) {
+      record.indexed = true;
+      state.requestIndex.erase(request);
+    }
+    record.reservation = std::move(victim->second);
+    state.reservations.erase(victim);
+    pruned.push_back(std::move(record));
+  }
+}
+
+void restorePrunedReservations(RuntimeState& state, const std::vector<PrunedReservation>& pruned) {
+  for (const PrunedReservation& record : pruned) {
+    if (record.indexed) state.requestIndex[record.reservation.requestId] = record.reservation.id;
+    state.reservations[record.reservation.id] = record.reservation;
   }
 }
 
